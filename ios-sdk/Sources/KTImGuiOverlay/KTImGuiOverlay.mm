@@ -158,6 +158,7 @@ static NSString *const kPrefAlpha = @"ktaov.panel_alpha";
     BOOL _pillQuickSell;
     BOOL _inBackground;
     double _lastFrameTime;
+    double _copiedFeedbackUntil;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -489,9 +490,11 @@ static void KTDrawBadge(const char *text, ImVec4 bg, ImVec4 fg) {
             {
                 // Top Header Bar inside Content
                 const char *titles[] = {"Tổng quan & Bản quyền", "Giao diện & Hiệu ứng", "Tiện ích & Catalog", "Bảo vệ Telemetry (12)", "Thông tin GameBridge"};
+                float headerRightX = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
                 ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.00f, 1.0f), "%s", titles[_selectedTab]);
                 float closeBtnW = 28.0f;
-                ImGui::SameLine(ImGui::GetContentRegionAvail().x - closeBtnW + ImGui::GetCursorPosX());
+                ImGui::SameLine();
+                ImGui::SetCursorPosX(fmax(ImGui::GetCursorPosX(), headerRightX - closeBtnW));
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.20f, 0.36f, 0.85f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.25f, 0.35f, 0.95f));
                 if (ImGui::Button("X", ImVec2(closeBtnW, 24.0f))) {
@@ -504,31 +507,42 @@ static void KTDrawBadge(const char *text, ImVec4 bg, ImVec4 fg) {
                 ImGui::BeginChild("##KTContentScroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
                 {
                     if (_selectedTab == 0) {
-                        ImGui::BeginChild("##CardStatus", ImVec2(0.0f, 146.0f), ImGuiChildFlags_Borders);
+                        ImGuiChildFlags cardFlags = ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY;
+                        ImGui::BeginChild("##CardStatus", ImVec2(0.0f, 0.0f), cardFlags);
                         KTDrawBadge("ED25519 VERIFIED", ImVec4(0.08f, 0.35f, 0.30f, 0.9f), ImVec4(0.35f, 0.95f, 0.72f, 1.0f));
                         ImGui::SameLine();
                         KTDrawBadge("ARM64", ImVec4(0.18f, 0.22f, 0.52f, 0.9f), ImVec4(0.65f, 0.82f, 1.0f, 1.0f));
                         ImGui::Spacing();
                         ImGui::TextDisabled("Key kích hoạt");
-                        ImGui::SameLine(110.0f);
-                        ImGui::Text("%s", _licenseKey.UTF8String ?: "-");
+                        ImGui::SameLine(108.0f);
+                        ImGui::TextWrapped("%s", _licenseKey.UTF8String ?: "-");
                         ImGui::TextDisabled("Thời hạn");
-                        ImGui::SameLine(110.0f);
+                        ImGui::SameLine(108.0f);
                         ImGui::TextColored(ImVec4(0.22f, 0.74f, 0.97f, 1.0f), "%d giờ %d phút", hrs, mins);
                         ImGui::TextDisabled("Device ID");
-                        ImGui::SameLine(110.0f);
+                        ImGui::SameLine(108.0f);
                         ImGui::TextWrapped("%s", _deviceID.UTF8String ?: "-");
                         ImGui::EndChild();
 
                         ImGui::Spacing();
-                        ImGui::BeginChild("##CardActions", ImVec2(0.0f, 64.0f), ImGuiChildFlags_Borders);
-                        if (ImGui::Button("Copy Device ID", ImVec2(140.0f, 32.0f))) {
+                        ImGui::BeginChild("##CardActions", ImVec2(0.0f, 0.0f), cardFlags);
+                        float actW = ImGui::GetContentRegionAvail().x;
+                        bool hasGetKey = (_getKeyURL.length > 0);
+                        bool copiedActive = (now < _copiedFeedbackUntil);
+                        bool sideBySide = (hasGetKey && actW >= 250.0f);
+                        float leftW = sideBySide ? (actW - 8.0f) * 0.44f : actW;
+                        float rightW = sideBySide ? (actW - 8.0f) - leftW : actW;
+
+                        if (copiedActive) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.08f, 0.52f, 0.38f, 0.95f));
+                        if (ImGui::Button(copiedActive ? "Đã copy ID!" : "Copy Device ID", ImVec2(leftW, 32.0f))) {
                             [UIPasteboard generalPasteboard].string = _deviceID ?: @"";
+                            _copiedFeedbackUntil = now + 2.0;
                         }
-                        if (_getKeyURL.length > 0) {
-                            ImGui::SameLine();
+                        if (copiedActive) ImGui::PopStyleColor();
+                        if (hasGetKey) {
+                            if (sideBySide) ImGui::SameLine();
                             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.55f, 0.78f, 0.92f));
-                            if (ImGui::Button("Mở trang Get Key (24h)", ImVec2(175.0f, 32.0f))) {
+                            if (ImGui::Button("Mở trang Get Key (24h)", ImVec2(rightW, 32.0f))) {
                                 NSURL *u = [NSURL URLWithString:_getKeyURL];
                                 if (u) [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
                             }
@@ -536,8 +550,9 @@ static void KTDrawBadge(const char *text, ImVec4 bg, ImVec4 fg) {
                         }
                         ImGui::EndChild();
                     } else if (_selectedTab == 1) {
-                        ImGui::BeginChild("##CardVisual", ImVec2(0.0f, 192.0f), ImGuiChildFlags_Borders);
+                        ImGui::BeginChild("##CardVisual", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
                         ImGui::TextDisabled("Độ trong suốt nền kính");
+                        ImGui::SetNextItemWidth(-1.0f);
                         if (ImGui::SliderFloat("##AlphaSlider", &_panelAlpha, 0.45f, 1.0f, "%.2f")) {
                             [[NSUserDefaults standardUserDefaults] setFloat:_panelAlpha forKey:kPrefAlpha];
                         }
@@ -556,7 +571,8 @@ static void KTDrawBadge(const char *text, ImVec4 bg, ImVec4 fg) {
                         }
                         ImGui::EndChild();
                     } else if (_selectedTab == 2) {
-                        ImGui::BeginChild("##CardSkin", ImVec2(0.0f, 96.0f), ImGuiChildFlags_Borders);
+                        ImGuiChildFlags cardFlags = ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY;
+                        ImGui::BeginChild("##CardSkin", ImVec2(0.0f, 0.0f), cardFlags);
                         bool safeMode = _safeSkinMode;
                         if (KTDrawToggleSwitch("safeSkin", "Chế độ an toàn (Catalog sạch)", "Nguồn: KH4NHTU0N9/aov/main/data.json", &safeMode)) {
                             _safeSkinMode = safeMode;
@@ -564,7 +580,7 @@ static void KTDrawBadge(const char *text, ImVec4 bg, ImVec4 fg) {
                         ImGui::EndChild();
 
                         ImGui::Spacing();
-                        ImGui::BeginChild("##CardPills", ImVec2(0.0f, 114.0f), ImGuiChildFlags_Borders);
+                        ImGui::BeginChild("##CardPills", ImVec2(0.0f, 0.0f), cardFlags);
                         bool qAim = _pillQuickAim;
                         if (KTDrawToggleSwitch("qAim", "Quick Pill: Aim", "Hiển thị công tắc nhanh Aim", &qAim)) {
                             _pillQuickAim = qAim;
@@ -576,7 +592,7 @@ static void KTDrawBadge(const char *text, ImVec4 bg, ImVec4 fg) {
                         ImGui::EndChild();
                     } else if (_selectedTab == 3) {
                         ImGui::TextDisabled("ASLR Unity: 0x%llX", (unsigned long long)ktbridge::GetUnityASLRSlide());
-                        if (ImGui::BeginTable("##antiban_tbl", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 215.0f))) {
+                        if (ImGui::BeginTable("##antiban_tbl", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0.0f, -1.0f))) {
                             ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 34.0f);
                             ImGui::TableSetupColumn("Vector", ImGuiTableColumnFlags_WidthStretch);
                             ImGui::TableSetupColumn("VA", ImGuiTableColumnFlags_WidthFixed, 86.0f);
@@ -616,7 +632,7 @@ static void KTDrawBadge(const char *text, ImVec4 bg, ImVec4 fg) {
                             ImGui::EndTable();
                         }
                     } else {
-                        ImGui::BeginChild("##CardBridge", ImVec2(0.0f, 168.0f), ImGuiChildFlags_Borders);
+                        ImGui::BeginChild("##CardBridge", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
                         KTDrawBadge(ktbridge::IsUnityFrameworkLoaded() ? "UNITY LOADED" : "WAITING UNITY",
                                     ktbridge::IsUnityFrameworkLoaded() ? ImVec4(0.08f, 0.35f, 0.30f, 0.9f) : ImVec4(0.35f, 0.25f, 0.10f, 0.9f),
                                     ktbridge::IsUnityFrameworkLoaded() ? ImVec4(0.35f, 0.95f, 0.72f, 1.0f) : ImVec4(0.98f, 0.80f, 0.35f, 1.0f));
