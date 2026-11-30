@@ -264,31 +264,45 @@ public final class KeyAuthGate: NSObject {
     @MainActor
     private static func bringMenuToFrontIfNeeded(menuVC: UIViewController, in activeRoot: UIViewController) {
         guard let view = menuVC.viewIfLoaded else { return }
+        let activeWindow = activeRoot.view.window
         var topHost = view
-        while let parent = topHost.superview, parent !== activeRoot.view {
+        while let parent = topHost.superview, parent !== activeRoot.view, parent !== activeWindow {
+            ensureInteractive(parent)
             topHost = parent
         }
-        if topHost.superview === activeRoot.view {
-            if !activeRoot.view.bounds.isEmpty, topHost.frame != activeRoot.view.bounds {
+        let hostParent = topHost.superview
+        if hostParent === activeRoot.view || hostParent === activeWindow {
+            if let hostContainer = hostParent,
+               !hostContainer.bounds.isEmpty,
+               topHost.frame != hostContainer.bounds {
                 topHost.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                topHost.frame = activeRoot.view.bounds
+                topHost.frame = hostContainer.bounds
             }
             if let viewParent = view.superview,
-               viewParent !== activeRoot.view,
+               viewParent !== hostParent,
                !viewParent.bounds.isEmpty,
                view.frame != viewParent.bounds {
                 view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                 view.frame = viewParent.bounds
             }
             ensureInteractive(topHost)
-            if let vp = view.superview, vp !== topHost, vp !== activeRoot.view {
-                ensureInteractive(vp)
-            }
             ensureInteractive(view)
 
             if activeRoot.presentedViewController == nil,
-               activeRoot.view.subviews.last !== topHost {
-                activeRoot.view.bringSubviewToFront(topHost)
+               let hostContainer = hostParent,
+               hostContainer.subviews.last !== topHost {
+                hostContainer.bringSubviewToFront(topHost)
+            }
+        }
+        if activeRoot.presentedViewController == nil,
+           let activeWindow,
+           activeRoot.view.superview === activeWindow,
+           let rootIdx = activeWindow.subviews.firstIndex(where: { $0 === activeRoot.view }),
+           rootIdx < activeWindow.subviews.count - 1 {
+            let above = activeWindow.subviews[(rootIdx + 1)...]
+            let hasTransition = above.contains { NSStringFromClass(type(of: $0)).contains("Transition") }
+            if !hasTransition {
+                activeWindow.bringSubviewToFront(activeRoot.view)
             }
         }
         if menuVC.responds(to: NSSelectorFromString("panel")),

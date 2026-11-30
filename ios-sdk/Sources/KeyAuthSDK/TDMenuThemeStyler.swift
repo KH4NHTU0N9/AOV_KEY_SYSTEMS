@@ -60,6 +60,15 @@ enum TDMenuThemeStyler {
             swizzleNavSetAccent(cls: navBtnClass)
             swizzleNavLayoutSubviews(cls: navBtnClass)
         }
+
+        if #available(iOS 14.0, *), ProcessInfo.processInfo.isiOSAppOnMac {
+            // macOS Designed for iPad wraps UITextField (secureTextEntry) in an AppKit text host
+            // that intercepts pointer clicks and does not hide overlays from macOS screenshots.
+            UserDefaults.standard.set(false, forKey: "HideHacker")
+            if let hostClass: AnyClass = objc_getClass("TDCaptureHost") as? AnyClass {
+                swizzleCaptureHostOnMac(cls: hostClass)
+            }
+        }
     }
 
     static func applyToSharedTDMenu() {
@@ -491,6 +500,19 @@ enum TDMenuThemeStyler {
         method_setImplementation(method, imp_implementationWithBlock(block))
     }
 
+    private static func swizzleCaptureHostOnMac(cls: AnyClass) {
+        let sel = NSSelectorFromString("applyProtection:")
+        guard let method = class_getInstanceMethod(cls, sel) else { return }
+        let origIMP = method_getImplementation(method)
+        typealias OrigFn = @convention(c) (AnyObject, Selector, Bool) -> Bool
+        let origFn = unsafeBitCast(origIMP, to: OrigFn.self)
+
+        let block: @convention(block) (AnyObject, Bool) -> Bool = { instance, _ in
+            return origFn(instance, sel, false)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
+    }
+
     // MARK: - Theme + AutoEquipment UI Injection
 
     private static func syncFullSlotRowOnly(in menuVC: UIViewController) {
@@ -513,6 +535,27 @@ enum TDMenuThemeStyler {
         didSyncNativeDefaults = true
         ensureFullSlotDefault(applyToNative: syncNative)
         ensureFix3yDefault(applyToNative: syncNative)
+
+        if #available(iOS 14.0, *), ProcessInfo.processInfo.isiOSAppOnMac,
+           let hostClass: AnyClass = objc_getClass("TDCaptureHost") as? AnyClass {
+            var cursor: UIView? = menuVC.view.superview
+            while let current = cursor {
+                if current.isKind(of: hostClass) {
+                    let protSel = NSSelectorFromString("protectionEnabled")
+                    let applySel = NSSelectorFromString("applyProtection:")
+                    if current.responds(to: protSel),
+                       (current.value(forKey: "protectionEnabled") as? Bool) == true,
+                       current.responds(to: applySel),
+                       let method = class_getInstanceMethod(hostClass, applySel) {
+                        typealias ApplyFn = @convention(c) (AnyObject, Selector, Bool) -> Bool
+                        let fn = unsafeBitCast(method_getImplementation(method), to: ApplyFn.self)
+                        _ = fn(current, applySel, false)
+                    }
+                    break
+                }
+                cursor = current.superview
+            }
+        }
 
         let panel = optionalView(menuVC, key: "panel")
         if let panel {
