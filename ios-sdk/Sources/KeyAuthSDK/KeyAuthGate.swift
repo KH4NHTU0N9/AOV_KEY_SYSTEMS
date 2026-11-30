@@ -178,6 +178,16 @@ public final class KeyAuthGate: NSObject {
                 authorizedMenuLoad = obj
                 hideStandaloneOverlay()
                 attachMenu(menuLoadObj: obj)
+                let activeWin = findKeyWindow() ?? window
+                if let tdClass: AnyClass = objc_getClass("TDMenuController") as? AnyClass,
+                   let sharedObj = (tdClass as AnyObject).perform(NSSelectorFromString("shared"))?.takeUnretainedValue(),
+                   let menuVC = sharedObj as? UIViewController,
+                   let activeRoot = activeWin.rootViewController {
+                    if menuVC.viewIfLoaded?.window !== activeWin || menuVC.parent !== activeRoot {
+                        attachMenu(menuLoadObj: obj, preferredWindow: activeWin)
+                    }
+                    bringMenuToFrontIfNeeded(menuVC: menuVC, in: activeRoot)
+                }
                 TDMenuThemeStyler.applyToSharedTDMenu()
             } else {
                 let activeWindow = findKeyWindow() ?? window
@@ -224,11 +234,86 @@ public final class KeyAuthGate: NSObject {
     }
 
     @MainActor
-    private static func attachMenu(menuLoadObj: NSObject) {
+    private static func attachMenu(menuLoadObj: NSObject, preferredWindow: UIWindow? = nil) {
         lastAttachAttemptAt = Date().timeIntervalSince1970
+        if let preferredWindow,
+           preferredWindow.rootViewController != nil,
+           let tdClass: AnyClass = objc_getClass("TDMenuController") as? AnyClass {
+            let sharedSel = NSSelectorFromString("shared")
+            let installSel = NSSelectorFromString("installInWindow:")
+            if (tdClass as AnyObject).responds(to: sharedSel),
+               let sharedObj = (tdClass as AnyObject).perform(sharedSel)?.takeUnretainedValue() as? NSObject,
+               sharedObj.responds(to: installSel) {
+                _ = sharedObj.perform(installSel, with: preferredWindow)
+                return
+            }
+        }
         let initSel = NSSelectorFromString("initTapGes")
         if menuLoadObj.responds(to: initSel) {
             _ = menuLoadObj.perform(initSel)
+        }
+    }
+
+    @MainActor
+    private static func ensureInteractive(_ target: UIView) {
+        if target.isHidden { target.isHidden = false }
+        if target.alpha < 1.0 { target.alpha = 1.0 }
+        if !target.isUserInteractionEnabled { target.isUserInteractionEnabled = true }
+    }
+
+    @MainActor
+    private static func bringMenuToFrontIfNeeded(menuVC: UIViewController, in activeRoot: UIViewController) {
+        guard let view = menuVC.viewIfLoaded else { return }
+        var topHost = view
+        while let parent = topHost.superview, parent !== activeRoot.view {
+            topHost = parent
+        }
+        if topHost.superview === activeRoot.view {
+            if !activeRoot.view.bounds.isEmpty, topHost.frame != activeRoot.view.bounds {
+                topHost.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                topHost.frame = activeRoot.view.bounds
+            }
+            if let viewParent = view.superview,
+               viewParent !== activeRoot.view,
+               !viewParent.bounds.isEmpty,
+               view.frame != viewParent.bounds {
+                view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                view.frame = viewParent.bounds
+            }
+            ensureInteractive(topHost)
+            if let vp = view.superview, vp !== topHost, vp !== activeRoot.view {
+                ensureInteractive(vp)
+            }
+            ensureInteractive(view)
+
+            if activeRoot.presentedViewController == nil,
+               activeRoot.view.subviews.last !== topHost {
+                activeRoot.view.bringSubviewToFront(topHost)
+            }
+        }
+        if menuVC.responds(to: NSSelectorFromString("panel")),
+           menuVC.responds(to: NSSelectorFromString("bubble")),
+           let panel = menuVC.value(forKey: "panel") as? UIView,
+           let bubble = menuVC.value(forKey: "bubble") as? UIView {
+            if panel.isHidden {
+                if bubble.isHidden { bubble.isHidden = false }
+                if bubble.alpha < 0.1 { bubble.alpha = 1.0 }
+                if !bubble.isUserInteractionEnabled { bubble.isUserInteractionEnabled = true }
+                if view.bounds.width > 40, view.bounds.height > 40 {
+                    let safeArea = view.bounds.insetBy(
+                        dx: max(12, bubble.bounds.width * 0.5),
+                        dy: max(12, bubble.bounds.height * 0.5)
+                    )
+                    if safeArea.width > 0, safeArea.height > 0, !safeArea.contains(bubble.center) {
+                        bubble.center = CGPoint(
+                            x: min(max(bubble.center.x, safeArea.minX), safeArea.maxX),
+                            y: min(max(bubble.center.y, safeArea.minY), safeArea.maxY)
+                        )
+                    }
+                }
+            } else if !panel.isUserInteractionEnabled {
+                panel.isUserInteractionEnabled = true
+            }
         }
     }
 
@@ -284,31 +369,27 @@ public final class KeyAuthGate: NSObject {
                     let loadedView = menuVC.viewIfLoaded
                     let currentWin = loadedView?.window
                     let detached = (loadedView == nil || loadedView?.superview == nil || currentWin == nil || currentWin?.isHidden == true)
-                    if detached && (now - lastAttachAttemptAt) >= 3.0 {
-                        attachMenu(menuLoadObj: menuLoadObj)
+                    let wrongParent = (menuVC.parent !== activeRoot)
+                    let wrongWindow = (currentWin !== activeWindow)
+                    if activeRoot.presentedViewController == nil,
+                       (detached || wrongParent || wrongWindow),
+                       (now - lastAttachAttemptAt) >= 3.0 {
+                        if detached {
+                            attachMenu(menuLoadObj: menuLoadObj)
+                            // Re-target activeWindow directly in case MenuLoad picked a stale scene window.
+                            if menuVC.viewIfLoaded?.window !== activeWindow || menuVC.parent !== activeRoot {
+                                attachMenu(menuLoadObj: menuLoadObj, preferredWindow: activeWindow)
+                            }
+                        } else {
+                            attachMenu(menuLoadObj: menuLoadObj, preferredWindow: activeWindow)
+                        }
                         TDMenuThemeStyler.applyToSharedTDMenu()
                     }
-                    if let view = menuVC.viewIfLoaded,
-                       let superview = view.superview,
-                       superview === activeRoot.view,
-                       activeRoot.presentedViewController == nil,
-                       superview.subviews.last !== view {
-                        superview.bringSubviewToFront(view)
-                    }
-                    if menuVC.responds(to: NSSelectorFromString("panel")),
-                       menuVC.responds(to: NSSelectorFromString("bubble")),
-                       let panel = menuVC.value(forKey: "panel") as? UIView,
-                       let bubble = menuVC.value(forKey: "bubble") as? UIView,
-                       panel.isHidden,
-                       (bubble.isHidden || bubble.alpha < 0.1) {
-                        bubble.isHidden = false
-                        bubble.alpha = 1.0
-                        bubble.isUserInteractionEnabled = true
-                    }
-                } else if (now - lastAttachAttemptAt) >= 3.0 {
+                    bringMenuToFrontIfNeeded(menuVC: menuVC, in: activeRoot)
+                } else if activeRoot.presentedViewController == nil, (now - lastAttachAttemptAt) >= 3.0 {
                     attachMenu(menuLoadObj: menuLoadObj)
                 }
-            } else if (now - lastAttachAttemptAt) >= 3.0 {
+            } else if activeRoot.presentedViewController == nil, (now - lastAttachAttemptAt) >= 3.0 {
                 attachMenu(menuLoadObj: menuLoadObj)
             }
             return

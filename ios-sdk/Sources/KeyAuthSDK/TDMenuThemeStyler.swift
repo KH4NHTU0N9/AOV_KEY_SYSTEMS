@@ -19,7 +19,10 @@ enum TDMenuThemeStyler {
     private static var swizzled = false
     private static var observersInstalled = false
     private static var isApplying = false
+    private static var didSyncNativeDefaults = false
+    private static var hasAppliedTheme = false
     private static var coordAssocKey: UInt8 = 0
+    private static var styledBlurAssocKey: UInt8 = 0
 
     static let fullSlotKey = "fullslot"
     static let fullSlotTileID = "ktaov-fullslot-option"
@@ -419,11 +422,19 @@ enum TDMenuThemeStyler {
             if let vc = instance as? UIViewController {
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
-                        applyTheme(to: vc)
+                        if hasAppliedTheme {
+                            syncFullSlotRowOnly(in: vc)
+                        } else {
+                            applyTheme(to: vc)
+                        }
                     }
                 } else {
                     DispatchQueue.main.async {
-                        applyTheme(to: vc)
+                        if hasAppliedTheme {
+                            syncFullSlotRowOnly(in: vc)
+                        } else {
+                            applyTheme(to: vc)
+                        }
                     }
                 }
             }
@@ -452,6 +463,11 @@ enum TDMenuThemeStyler {
                 themed = colorArg
             }
             origFn(btn, sel, themed)
+            if let uiBtn = btn as? UIButton, Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    styleNavButton(uiBtn, updateTextAndTint: true)
+                }
+            }
         }
         method_setImplementation(method, imp_implementationWithBlock(block))
     }
@@ -467,7 +483,8 @@ enum TDMenuThemeStyler {
             origFn(instance, sel)
             if let btn = instance as? UIButton, Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    styleNavButton(btn)
+                    // Only mutate CALayer/background inside layoutSubviews; avoid setTitleColor/tintColor relayout loops.
+                    styleNavButton(btn, updateTextAndTint: false)
                 }
             }
         }
@@ -489,10 +506,13 @@ enum TDMenuThemeStyler {
     static func applyTheme(to menuVC: UIViewController) {
         guard !isApplying, menuVC.isViewLoaded else { return }
         isApplying = true
+        hasAppliedTheme = true
         defer { isApplying = false }
 
-        ensureFullSlotDefault(applyToNative: true)
-        ensureFix3yDefault(applyToNative: true)
+        let syncNative = !didSyncNativeDefaults
+        didSyncNativeDefaults = true
+        ensureFullSlotDefault(applyToNative: syncNative)
+        ensureFix3yDefault(applyToNative: syncNative)
 
         let panel = optionalView(menuVC, key: "panel")
         if let panel {
@@ -564,7 +584,7 @@ enum TDMenuThemeStyler {
         if let tabs = optionalArray(menuVC, key: "tabs") {
             for item in tabs {
                 if let btn = item as? UIButton {
-                    styleNavButton(btn)
+                    styleNavButton(btn, updateTextAndTint: true)
                 } else if let v = item as? UIView {
                     rethemeSubtree(v, insidePanel: false)
                 }
@@ -573,22 +593,27 @@ enum TDMenuThemeStyler {
     }
 
     private static func installTopGlow(in panel: UIView) {
+        let targetFrame = CGRect(x: 18, y: 0, width: max(60, panel.bounds.width - 36), height: 2.5)
         let glow: UIView
         if let existing = panel.subviews.first(where: { $0.accessibilityIdentifier == topGlowID }) {
             glow = existing
         } else {
-            glow = UIView(frame: CGRect(x: 18, y: 0, width: max(60, panel.bounds.width - 36), height: 2.5))
+            glow = UIView(frame: targetFrame)
             glow.accessibilityIdentifier = topGlowID
             glow.isUserInteractionEnabled = false
             glow.autoresizingMask = [.flexibleWidth, .flexibleBottomMargin]
             glow.layer.cornerRadius = 1.25
             panel.addSubview(glow)
         }
-        glow.frame = CGRect(x: 18, y: 0, width: max(60, panel.bounds.width - 36), height: 2.5)
-        glow.backgroundColor = cyanAccent
+        if glow.frame != targetFrame {
+            glow.frame = targetFrame
+        }
+        if glow.backgroundColor != cyanAccent {
+            glow.backgroundColor = cyanAccent
+        }
     }
 
-    private static func styleNavButton(_ btn: UIButton) {
+    private static func styleNavButton(_ btn: UIButton, updateTextAndTint: Bool) {
         let isSelected = btn.isSelected
         let targetCorner: CGFloat = 10
         if btn.layer.cornerRadius < targetCorner {
@@ -601,9 +626,6 @@ enum TDMenuThemeStyler {
             ? cyanAccent.withAlphaComponent(0.75).cgColor
             : borderStroke.withAlphaComponent(0.45).cgColor
         let targetBorderWidth: CGFloat = isSelected ? 1.15 : 0.75
-        let targetTint = isSelected
-            ? cyanAccent
-            : UIColor(red: 0.58, green: 0.67, blue: 0.82, alpha: 1.0)
 
         if btn.backgroundColor != targetBg {
             btn.backgroundColor = targetBg
@@ -614,6 +636,10 @@ enum TDMenuThemeStyler {
         if btn.layer.borderColor != targetBorder {
             btn.layer.borderColor = targetBorder
         }
+        guard updateTextAndTint else { return }
+        let targetTint = isSelected
+            ? cyanAccent
+            : UIColor(red: 0.58, green: 0.67, blue: 0.82, alpha: 1.0)
         if btn.tintColor != targetTint {
             btn.tintColor = targetTint
         }
@@ -672,6 +698,7 @@ enum TDMenuThemeStyler {
                 offBadge: "MỌI LÚC"
             )
             row.accessibilityIdentifier = fullSlotTileID
+            row.autoresizingMask = [.flexibleWidth]
             row.syncState(isFullSlotEnabled())
             row.onToggle = { newVal in
                 setFullSlotEnabled(newVal)
@@ -730,6 +757,7 @@ enum TDMenuThemeStyler {
             offBadge: "TẮT"
         )
         row.accessibilityIdentifier = antiHistoryTileID
+        row.autoresizingMask = [.flexibleWidth]
         row.syncState(isFix3yEnabled())
         row.onToggle = { newVal in
             setFix3yEnabled(newVal)
@@ -800,7 +828,10 @@ enum TDMenuThemeStyler {
                 }
             }
         } else if let blur = view as? UIVisualEffectView {
-            blur.effect = UIBlurEffect(style: .dark)
+            if objc_getAssociatedObject(blur, &styledBlurAssocKey) == nil {
+                objc_setAssociatedObject(blur, &styledBlurAssocKey, true as NSNumber, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+                blur.effect = UIBlurEffect(style: .dark)
+            }
             blur.contentView.backgroundColor = cardBg.withAlphaComponent(0.72)
         }
 
