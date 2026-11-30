@@ -14,6 +14,7 @@ public final class KeyAuthGate: NSObject {
     private static var isReverifying = false
     private static var watchdogTimer: Timer?
     private static var lastReverifyAt: TimeInterval = 0
+    private static var lastAttachAttemptAt: TimeInterval = 0
     private static weak var authorizedMenuLoad: NSObject?
     private static weak var pendingMenuLoad: NSObject?
     private static var activeClient: LicenseClient?
@@ -88,10 +89,6 @@ public final class KeyAuthGate: NSObject {
         let targetSel = NSSelectorFromString("checkAndExecutePaidBlock")
         guard let method = class_getInstanceMethod(menuClass, targetSel) else {
             return false
-        }
-
-        DispatchQueue.main.async {
-            TDMenuThemeStyler.installIfNeeded()
         }
 
         let block: @convention(block) (AnyObject) -> Void = { menuLoadInstance in
@@ -178,11 +175,13 @@ public final class KeyAuthGate: NSObject {
             TDMenuThemeStyler.installIfNeeded()
             if let obj = effectiveMenuLoad {
                 authorizedMenuLoad = obj
+                hideStandaloneOverlay()
                 attachMenu(menuLoadObj: obj)
                 TDMenuThemeStyler.applyToSharedTDMenu()
+            } else {
+                let activeWindow = findKeyWindow() ?? window
+                presentStandaloneOverlay(in: activeWindow, payload: payload, serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
             }
-            let activeWindow = findKeyWindow() ?? window
-            presentStandaloneOverlay(in: activeWindow, payload: payload, serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
             startOverlayWatchdog(serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
         }
     }
@@ -225,6 +224,7 @@ public final class KeyAuthGate: NSObject {
 
     @MainActor
     private static func attachMenu(menuLoadObj: NSObject) {
+        lastAttachAttemptAt = Date().timeIntervalSince1970
         let initSel = NSSelectorFromString("initTapGes")
         if menuLoadObj.responds(to: initSel) {
             _ = menuLoadObj.perform(initSel)
@@ -281,14 +281,15 @@ public final class KeyAuthGate: NSObject {
                 if let sharedObj = (tdClass as AnyObject).perform(sharedSel)?.takeUnretainedValue(),
                    let menuVC = sharedObj as? UIViewController {
                     let loadedView = menuVC.viewIfLoaded
-                    let wrongParent = (menuVC.parent !== activeRoot)
-                    let wrongWindow = (loadedView?.window !== activeWindow)
-                    let detached = (loadedView?.superview == nil)
-                    if wrongParent || wrongWindow || detached {
+                    let currentWin = loadedView?.window
+                    let detached = (loadedView == nil || loadedView?.superview == nil || currentWin == nil || currentWin?.isHidden == true)
+                    if detached && (now - lastAttachAttemptAt) >= 3.0 {
                         attachMenu(menuLoadObj: menuLoadObj)
+                        TDMenuThemeStyler.applyToSharedTDMenu()
                     }
                     if let view = menuVC.viewIfLoaded,
                        let superview = view.superview,
+                       superview === activeRoot.view,
                        activeRoot.presentedViewController == nil,
                        superview.subviews.last !== view {
                         superview.bringSubviewToFront(view)
@@ -301,16 +302,18 @@ public final class KeyAuthGate: NSObject {
                        (bubble.isHidden || bubble.alpha < 0.1) {
                         bubble.isHidden = false
                         bubble.alpha = 1.0
+                        bubble.isUserInteractionEnabled = true
                     }
-                } else {
+                } else if (now - lastAttachAttemptAt) >= 3.0 {
                     attachMenu(menuLoadObj: menuLoadObj)
                 }
-            } else {
+            } else if (now - lastAttachAttemptAt) >= 3.0 {
                 attachMenu(menuLoadObj: menuLoadObj)
             }
+            return
         }
 
-        // Always keep KTImGuiOverlay visible alongside KTAOV or in standalone mode
+        // Standalone mode only (no KTAOV MenuLoad present)
         if let overlayCls: AnyClass = NSClassFromString("KTImGuiOverlay") {
             let visSel = NSSelectorFromString("isVisible")
             var visible = false
@@ -331,6 +334,7 @@ public final class KeyAuthGate: NSObject {
         isAuthorized = false
         authStarted = false
         isReverifying = false
+        lastAttachAttemptAt = 0
         pendingMenuLoad = nil
         activePayload = nil
         watchdogTimer?.invalidate()

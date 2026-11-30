@@ -26,25 +26,27 @@ enum TDMenuThemeStyler {
     static let dragHandleID = "ktaov-drag-handle"
     static let equipTileID = "equipment-tile"
 
-    private static let panelBg = UIColor(red: 0.055, green: 0.075, blue: 0.145, alpha: 0.96)
-    private static let sidebarBg = UIColor(red: 0.043, green: 0.063, blue: 0.125, alpha: 0.98)
-    private static let cardBg = UIColor(red: 0.086, green: 0.118, blue: 0.220, alpha: 0.96)
+    private static let panelBg = UIColor(red: 0.043, green: 0.063, blue: 0.129, alpha: 0.97)
+    private static let sidebarBg = UIColor(red: 0.027, green: 0.043, blue: 0.094, alpha: 0.98)
+    private static let cardBg = UIColor(red: 0.075, green: 0.106, blue: 0.208, alpha: 0.96)
     private static let cyanAccent = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 1.0)
     private static let indigoAccent = UIColor(red: 0.388, green: 0.400, blue: 0.945, alpha: 1.0)
-    private static let borderStroke = UIColor(red: 0.165, green: 0.216, blue: 0.369, alpha: 1.0)
-    private static let ruleStroke = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.24)
+    private static let borderStroke = UIColor(red: 0.165, green: 0.235, blue: 0.431, alpha: 1.0)
+    private static let ruleStroke = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.32)
+    private static let topGlowID = "ktaov-top-glow"
 
     static func installIfNeeded() {
-        ensureFullSlotDefault()
+        ensureFullSlotDefault(applyToNative: false)
         installNotificationObservers()
 
         guard !swizzled else { return }
         swizzled = true
 
         if let tdMenuClass: AnyClass = objc_getClass("TDMenuController") as? AnyClass {
-            for selName in ["loadView", "buildPage", "layoutMenu", "refreshState"] {
-                swizzleVoidNoArg(cls: tdMenuClass, selectorName: selName)
+            for selName in ["loadView", "buildPage", "layoutMenu"] {
+                swizzleVoidNoArg(cls: tdMenuClass, selectorName: selName, lightSyncOnly: false)
             }
+            swizzleVoidNoArg(cls: tdMenuClass, selectorName: "refreshState", lightSyncOnly: true)
             swizzleSetMenuVisible(cls: tdMenuClass)
         }
 
@@ -91,13 +93,15 @@ enum TDMenuThemeStyler {
         }
     }
 
-    private static func ensureFullSlotDefault() {
+    private static func ensureFullSlotDefault(applyToNative: Bool = true) {
         let ud = UserDefaults.standard
         if ud.object(forKey: fullSlotKey) == nil {
             ud.set(true, forKey: fullSlotKey)
             ud.synchronize()
         }
-        applyFullSlotToKTAOV(ud.bool(forKey: fullSlotKey))
+        if applyToNative {
+            applyFullSlotToKTAOV(ud.bool(forKey: fullSlotKey))
+        }
     }
 
     private static func ktaovSlide() -> UInt? {
@@ -329,7 +333,7 @@ enum TDMenuThemeStyler {
 
     // MARK: - Method Swizzles
 
-    private static func swizzleVoidNoArg(cls: AnyClass, selectorName: String) {
+    private static func swizzleVoidNoArg(cls: AnyClass, selectorName: String, lightSyncOnly: Bool) {
         let sel = NSSelectorFromString(selectorName)
         guard let method = class_getInstanceMethod(cls, sel) else { return }
         let origIMP = method_getImplementation(method)
@@ -341,11 +345,19 @@ enum TDMenuThemeStyler {
             if let vc = instance as? UIViewController {
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
-                        applyTheme(to: vc)
+                        if lightSyncOnly {
+                            syncFullSlotRowOnly(in: vc)
+                        } else {
+                            applyTheme(to: vc)
+                        }
                     }
                 } else {
                     DispatchQueue.main.async {
-                        applyTheme(to: vc)
+                        if lightSyncOnly {
+                            syncFullSlotRowOnly(in: vc)
+                        } else {
+                            applyTheme(to: vc)
+                        }
                     }
                 }
             }
@@ -362,6 +374,7 @@ enum TDMenuThemeStyler {
 
         let block: @convention(block) (AnyObject, Bool) -> Void = { instance, visible in
             origFn(instance, sel, visible)
+            guard visible else { return }
             if let vc = instance as? UIViewController {
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
@@ -386,10 +399,14 @@ enum TDMenuThemeStyler {
 
         let block: @convention(block) (AnyObject, AnyObject?) -> Void = { btn, colorArg in
             let themed: AnyObject?
-            if let col = colorArg as? UIColor, isGreenish(col) || isDarkNeutral(col) != .none {
-                themed = isGreenish(col) ? cyanAccent : indigoAccent
-            } else if colorArg is UIColor {
-                themed = cyanAccent
+            if let col = colorArg as? UIColor {
+                if isGreenish(col) {
+                    themed = cyanAccent
+                } else if isDarkNeutral(col) != .none {
+                    themed = indigoAccent
+                } else {
+                    themed = cyanAccent
+                }
             } else {
                 themed = colorArg
             }
@@ -407,11 +424,9 @@ enum TDMenuThemeStyler {
 
         let block: @convention(block) (AnyObject) -> Void = { instance in
             origFn(instance, sel)
-            if let btn = instance as? UIButton {
-                if Thread.isMainThread {
-                    MainActor.assumeIsolated {
-                        rethemeSingleView(btn, insidePanel: false)
-                    }
+            if let btn = instance as? UIButton, Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    styleNavButton(btn)
                 }
             }
         }
@@ -420,23 +435,43 @@ enum TDMenuThemeStyler {
 
     // MARK: - Theme + AutoEquipment UI Injection
 
+    private static func syncFullSlotRowOnly(in menuVC: UIViewController) {
+        guard menuVC.isViewLoaded, let panel = optionalView(menuVC, key: "panel") else { return }
+        if let row = findView(in: panel, accessibilityIdentifier: fullSlotTileID) as? KTEquipFullSlotRow {
+            row.syncState(isFullSlotEnabled())
+        }
+    }
+
     static func applyTheme(to menuVC: UIViewController) {
         guard !isApplying, menuVC.isViewLoaded else { return }
         isApplying = true
         defer { isApplying = false }
 
-        ensureFullSlotDefault()
+        ensureFullSlotDefault(applyToNative: true)
 
         let panel = optionalView(menuVC, key: "panel")
         if let panel {
             panel.backgroundColor = panelBg
-            panel.layer.cornerRadius = max(panel.layer.cornerRadius, 16)
-            panel.layer.borderWidth = 1.25
-            panel.layer.borderColor = cyanAccent.withAlphaComponent(0.55).cgColor
+            panel.layer.cornerRadius = max(panel.layer.cornerRadius, 18)
+            panel.layer.borderWidth = 1.4
+            panel.layer.borderColor = cyanAccent.withAlphaComponent(0.65).cgColor
+            installTopGlow(in: panel)
             rethemeSubtree(panel, insidePanel: true)
             installEquipmentEnhancements(in: panel, menuVC: menuVC)
         }
 
+        if let navScroll = optionalView(menuVC, key: "navScroll") {
+            navScroll.backgroundColor = sidebarBg
+            navScroll.layer.cornerRadius = 12
+            navScroll.layer.borderWidth = 0.8
+            navScroll.layer.borderColor = borderStroke.withAlphaComponent(0.65).cgColor
+        }
+        if let scroll = optionalView(menuVC, key: "scroll") {
+            scroll.backgroundColor = .clear
+        }
+        if let pageContent = optionalView(menuVC, key: "pageContent") {
+            pageContent.backgroundColor = .clear
+        }
         if let headerRule = optionalView(menuVC, key: "headerRule") {
             headerRule.backgroundColor = ruleStroke
         }
@@ -444,7 +479,35 @@ enum TDMenuThemeStyler {
             sidebarRule.backgroundColor = ruleStroke
         }
         if let heading = optionalView(menuVC, key: "heading") as? UILabel {
-            heading.textColor = UIColor(red: 0.92, green: 0.97, blue: 1.0, alpha: 1.0)
+            heading.textColor = UIColor(red: 0.91, green: 0.97, blue: 1.0, alpha: 1.0)
+        }
+        if let statusLabel = optionalView(menuVC, key: "statusLabel") as? UILabel {
+            statusLabel.textColor = cyanAccent
+        }
+        if let fpsLabel = optionalView(menuVC, key: "fpsLabel") as? UILabel {
+            fpsLabel.textColor = UIColor(red: 0.58, green: 0.67, blue: 0.82, alpha: 1.0)
+        }
+        if let closeBtn = optionalView(menuVC, key: "closeButton") as? UIButton {
+            closeBtn.backgroundColor = UIColor(red: 0.17, green: 0.09, blue: 0.16, alpha: 0.95)
+            closeBtn.layer.cornerRadius = max(closeBtn.layer.cornerRadius, 9)
+            closeBtn.layer.borderWidth = 1.0
+            closeBtn.layer.borderColor = UIColor(red: 0.96, green: 0.36, blue: 0.48, alpha: 0.65).cgColor
+            closeBtn.tintColor = UIColor(red: 0.99, green: 0.55, blue: 0.64, alpha: 1.0)
+        }
+        if let captureBtn = optionalView(menuVC, key: "captureButton") as? UIButton {
+            captureBtn.backgroundColor = UIColor(red: 0.06, green: 0.14, blue: 0.25, alpha: 0.95)
+            captureBtn.layer.cornerRadius = max(captureBtn.layer.cornerRadius, 9)
+            captureBtn.layer.borderWidth = 1.0
+            captureBtn.layer.borderColor = cyanAccent.withAlphaComponent(0.55).cgColor
+            captureBtn.tintColor = cyanAccent
+        }
+        if let fpsControl = optionalView(menuVC, key: "fpsControl") as? UISegmentedControl {
+            fpsControl.selectedSegmentTintColor = indigoAccent
+            fpsControl.backgroundColor = sidebarBg
+            fpsControl.layer.borderWidth = 1.0
+            fpsControl.layer.borderColor = borderStroke.cgColor
+            fpsControl.setTitleTextAttributes([.foregroundColor: UIColor.white], for: .selected)
+            fpsControl.setTitleTextAttributes([.foregroundColor: UIColor(red: 0.68, green: 0.77, blue: 0.90, alpha: 1.0)], for: .normal)
         }
         if let bubble = optionalView(menuVC, key: "bubble") {
             styleBubble(bubble, accent: cyanAccent)
@@ -454,10 +517,65 @@ enum TDMenuThemeStyler {
         }
         if let tabs = optionalArray(menuVC, key: "tabs") {
             for item in tabs {
-                if let btn = item as? UIView {
-                    rethemeSubtree(btn, insidePanel: false)
+                if let btn = item as? UIButton {
+                    styleNavButton(btn)
+                } else if let v = item as? UIView {
+                    rethemeSubtree(v, insidePanel: false)
                 }
             }
+        }
+    }
+
+    private static func installTopGlow(in panel: UIView) {
+        let glow: UIView
+        if let existing = panel.subviews.first(where: { $0.accessibilityIdentifier == topGlowID }) {
+            glow = existing
+        } else {
+            glow = UIView(frame: CGRect(x: 18, y: 0, width: max(60, panel.bounds.width - 36), height: 2.5))
+            glow.accessibilityIdentifier = topGlowID
+            glow.isUserInteractionEnabled = false
+            glow.autoresizingMask = [.flexibleWidth, .flexibleBottomMargin]
+            glow.layer.cornerRadius = 1.25
+            panel.addSubview(glow)
+        }
+        glow.frame = CGRect(x: 18, y: 0, width: max(60, panel.bounds.width - 36), height: 2.5)
+        glow.backgroundColor = cyanAccent
+    }
+
+    private static func styleNavButton(_ btn: UIButton) {
+        let isSelected = btn.isSelected
+        let targetCorner: CGFloat = 10
+        if btn.layer.cornerRadius < targetCorner {
+            btn.layer.cornerRadius = targetCorner
+        }
+        let targetBg = isSelected
+            ? UIColor(red: 0.094, green: 0.165, blue: 0.341, alpha: 0.96)
+            : UIColor(red: 0.051, green: 0.075, blue: 0.161, alpha: 0.78)
+        let targetBorder = isSelected
+            ? cyanAccent.withAlphaComponent(0.75).cgColor
+            : borderStroke.withAlphaComponent(0.45).cgColor
+        let targetBorderWidth: CGFloat = isSelected ? 1.15 : 0.75
+        let targetTint = isSelected
+            ? cyanAccent
+            : UIColor(red: 0.58, green: 0.67, blue: 0.82, alpha: 1.0)
+
+        if btn.backgroundColor != targetBg {
+            btn.backgroundColor = targetBg
+        }
+        if btn.layer.borderWidth != targetBorderWidth {
+            btn.layer.borderWidth = targetBorderWidth
+        }
+        if btn.layer.borderColor != targetBorder {
+            btn.layer.borderColor = targetBorder
+        }
+        if btn.tintColor != targetTint {
+            btn.tintColor = targetTint
+        }
+        let titleColor = isSelected
+            ? UIColor(red: 0.90, green: 0.97, blue: 1.0, alpha: 1.0)
+            : UIColor(red: 0.65, green: 0.73, blue: 0.87, alpha: 1.0)
+        if btn.titleColor(for: .normal) != titleColor {
+            btn.setTitleColor(titleColor, for: .normal)
         }
     }
 
@@ -523,17 +641,24 @@ enum TDMenuThemeStyler {
     }
 
     private static func styleBubble(_ view: UIView, accent: UIColor) {
-        view.layer.borderWidth = 1.5
-        view.layer.borderColor = accent.withAlphaComponent(0.85).cgColor
+        view.backgroundColor = sidebarBg
+        view.layer.borderWidth = 1.8
+        view.layer.borderColor = accent.withAlphaComponent(0.92).cgColor
         view.layer.shadowColor = accent.cgColor
-        view.layer.shadowRadius = 7.0
-        view.layer.shadowOpacity = 0.45
+        view.layer.shadowRadius = 8.0
+        view.layer.shadowOpacity = 0.55
         view.layer.shadowOffset = .zero
+        if let btn = view as? UIButton {
+            btn.tintColor = accent
+            btn.setTitleColor(UIColor(red: 0.90, green: 0.97, blue: 1.0, alpha: 1.0), for: .normal)
+        }
         rethemeSubtree(view, insidePanel: false)
     }
 
     private static func rethemeSubtree(_ view: UIView, insidePanel: Bool) {
-        if view.accessibilityIdentifier == fullSlotTileID || view.accessibilityIdentifier == dragHandleID {
+        if view.accessibilityIdentifier == fullSlotTileID ||
+            view.accessibilityIdentifier == dragHandleID ||
+            view.accessibilityIdentifier == topGlowID {
             return
         }
         rethemeSingleView(view, insidePanel: insidePanel)
@@ -543,7 +668,9 @@ enum TDMenuThemeStyler {
     }
 
     private static func rethemeSingleView(_ view: UIView, insidePanel: Bool) {
-        if view.accessibilityIdentifier == fullSlotTileID || view.accessibilityIdentifier == dragHandleID {
+        if view.accessibilityIdentifier == fullSlotTileID ||
+            view.accessibilityIdentifier == dragHandleID ||
+            view.accessibilityIdentifier == topGlowID {
             return
         }
         if let sw = view as? UISwitch {
@@ -559,10 +686,23 @@ enum TDMenuThemeStyler {
             seg.backgroundColor = sidebarBg
             seg.layer.borderWidth = 1.0
             seg.layer.borderColor = borderStroke.cgColor
+            seg.setTitleTextAttributes([.foregroundColor: UIColor.white], for: .selected)
+            seg.setTitleTextAttributes([.foregroundColor: UIColor(red: 0.68, green: 0.77, blue: 0.90, alpha: 1.0)], for: .normal)
         } else if let img = view as? UIImageView {
             if let tc = img.tintColor, isGreenish(tc) {
                 img.tintColor = cyanAccent
             }
+        } else if let lbl = view as? UILabel {
+            if let col = lbl.textColor {
+                if isGreenish(col) {
+                    lbl.textColor = cyanAccent
+                } else if isMutedOrDarkText(col) {
+                    lbl.textColor = UIColor(red: 0.86, green: 0.92, blue: 0.99, alpha: 1.0)
+                }
+            }
+        } else if let blur = view as? UIVisualEffectView {
+            blur.effect = UIBlurEffect(style: .dark)
+            blur.contentView.backgroundColor = cardBg.withAlphaComponent(0.72)
         }
 
         if let bg = view.backgroundColor {
@@ -574,9 +714,10 @@ enum TDMenuThemeStyler {
                     view.backgroundColor = sidebarBg
                 case .card:
                     view.backgroundColor = cardBg
-                    if view.layer.cornerRadius >= 6 && view.layer.borderWidth < 0.5 {
-                        view.layer.borderWidth = 0.8
-                        view.layer.borderColor = borderStroke.cgColor
+                    if view.layer.cornerRadius >= 6 {
+                        view.layer.cornerRadius = max(view.layer.cornerRadius, 10)
+                        view.layer.borderWidth = max(view.layer.borderWidth, 0.9)
+                        view.layer.borderColor = borderStroke.withAlphaComponent(0.85).cgColor
                     }
                 case .none:
                     break
@@ -596,7 +737,7 @@ enum TDMenuThemeStyler {
             layer.backgroundColor = cyanAccent.cgColor
         }
         if let cgBorder = layer.borderColor, isGreenish(UIColor(cgColor: cgBorder)) {
-            layer.borderColor = cyanAccent.withAlphaComponent(0.75).cgColor
+            layer.borderColor = cyanAccent.withAlphaComponent(0.80).cgColor
         }
         if let shape = layer as? CAShapeLayer {
             if let fill = shape.fillColor, isGreenish(UIColor(cgColor: fill)) {
@@ -619,31 +760,54 @@ enum TDMenuThemeStyler {
         case card
     }
 
-    private static func isDarkNeutral(_ color: UIColor) -> NeutralTone {
+    private static func resolveRGBA(_ color: UIColor) -> (CGFloat, CGFloat, CGFloat, CGFloat)? {
+        let resolved: UIColor
+        if #available(iOS 13.0, *) {
+            resolved = color.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark))
+        } else {
+            resolved = color
+        }
         var r: CGFloat = 0
         var g: CGFloat = 0
         var b: CGFloat = 0
         var a: CGFloat = 0
-        guard color.getRed(&r, green: &g, blue: &b, alpha: &a), a > 0.35 else {
+        if resolved.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return (r, g, b, a)
+        }
+        var w: CGFloat = 0
+        if resolved.getWhite(&w, alpha: &a) {
+            return (w, w, w, a)
+        }
+        return nil
+    }
+
+    private static func isDarkNeutral(_ color: UIColor) -> NeutralTone {
+        guard let (r, g, b, a) = resolveRGBA(color), a > 0.25 else {
             return .none
         }
         let maxC = max(r, g, b)
         let minC = min(r, g, b)
-        guard maxC < 0.28, (maxC - minC) < 0.06 else {
+        // Skip clearly saturated bright hues; capture grays, charcoals, and dark slates
+        guard maxC < 0.36, (maxC - minC) < 0.16 else {
             return .none
         }
         return maxC < 0.12 ? .deep : .card
     }
 
-    private static func isGreenish(_ color: UIColor) -> Bool {
-        var r: CGFloat = 0
-        var g: CGFloat = 0
-        var b: CGFloat = 0
-        var a: CGFloat = 0
-        guard color.getRed(&r, green: &g, blue: &b, alpha: &a), a > 0.15 else {
+    private static func isMutedOrDarkText(_ color: UIColor) -> Bool {
+        guard let (r, g, b, a) = resolveRGBA(color), a > 0.5 else {
             return false
         }
-        return g > 0.35 && (g - r) > 0.12 && (g - b) > 0.10
+        let maxC = max(r, g, b)
+        let minC = min(r, g, b)
+        return maxC < 0.55 && (maxC - minC) < 0.10
+    }
+
+    private static func isGreenish(_ color: UIColor) -> Bool {
+        guard let (r, g, b, a) = resolveRGBA(color), a > 0.15 else {
+            return false
+        }
+        return g > 0.32 && (g - r) > 0.10 && (g - b) > 0.06
     }
 
     private static func collectViews(in root: UIView, matchingID id: String, into result: inout [UIView]) {
@@ -783,6 +947,8 @@ private final class KTEquipFullSlotRow: UIView {
     }
 }
 
+private final class KTEquipLongPressGestureRecognizer: UILongPressGestureRecognizer {}
+
 /// Manages drag-and-drop reordering across the 8 equipment tiles inside TDMenuController.
 @MainActor
 private final class KTEquipDragCoordinator: NSObject {
@@ -800,21 +966,42 @@ private final class KTEquipDragCoordinator: NSObject {
     private var activeTile: UIView?
 
     func configureTiles(_ orderedTiles: [UIView]) {
+        // Ensure any stale mid-drag state is cleaned up when tiles are rebuilt
+        if isDragging {
+            isDragging = false
+            floatingView?.removeFromSuperview()
+            placeholderView?.removeFromSuperview()
+            activeTile?.alpha = 1.0
+            floatingView = nil
+            placeholderView = nil
+            activeTile = nil
+        }
+        if let scroll = container as? UIScrollView, !scroll.isScrollEnabled {
+            scroll.isScrollEnabled = true
+        }
+
         tiles = orderedTiles
         slotFrames = orderedTiles.map(\.frame)
 
         for tile in orderedTiles {
-            // Remove KTAOV's legacy UILongPressGestureRecognizer ("Chuyển đồ đến vị trí") popup
+            // Remove KTAOV's legacy UILongPressGestureRecognizer ("Chuyển đồ đến vị trí") once, keep ours intact
+            var hasOwnLongPress = false
             if let existing = tile.gestureRecognizers {
-                for gr in existing where gr is UILongPressGestureRecognizer && gr.view === tile {
-                    tile.removeGestureRecognizer(gr)
+                for gr in existing {
+                    if gr is KTEquipLongPressGestureRecognizer {
+                        hasOwnLongPress = true
+                    } else if gr is UILongPressGestureRecognizer && gr.view === tile {
+                        tile.removeGestureRecognizer(gr)
+                    }
                 }
             }
 
-            let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleDrag(_:)))
-            lp.minimumPressDuration = 0.16
-            lp.allowableMovement = 26
-            tile.addGestureRecognizer(lp)
+            if !hasOwnLongPress {
+                let lp = KTEquipLongPressGestureRecognizer(target: self, action: #selector(handleDrag(_:)))
+                lp.minimumPressDuration = 0.28
+                lp.allowableMovement = 24
+                tile.addGestureRecognizer(lp)
+            }
 
             // Also attach a crisp top-right drag handle ("≡") with 0s-delay UIPanGestureRecognizer
             if tile.subviews.first(where: { $0.accessibilityIdentifier == TDMenuThemeStyler.dragHandleID }) == nil {
