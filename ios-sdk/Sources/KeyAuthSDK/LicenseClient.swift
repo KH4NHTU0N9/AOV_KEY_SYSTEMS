@@ -53,16 +53,22 @@ public final class LicenseClient {
     private let serviceName: String
     private let session: URLSession
 
+    private static let defaultSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg)
+    }()
+
     public init(
         baseURL: URL,
         publicKeyBase64: String,
         serviceName: String = "com.ktaov.keyauth",
-        session: URLSession = .shared
+        session: URLSession? = nil
     ) {
         self.baseURL = baseURL
         self.publicKeyBase64 = publicKeyBase64
         self.serviceName = serviceName
-        self.session = session
+        self.session = session ?? Self.defaultSession
     }
 
     /// Normalizes a configured Get-Key portal URL and appends `?code=<deviceID>`.

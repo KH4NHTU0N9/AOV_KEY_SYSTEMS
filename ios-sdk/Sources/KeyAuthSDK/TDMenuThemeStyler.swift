@@ -23,6 +23,8 @@ enum TDMenuThemeStyler {
 
     static let fullSlotKey = "fullslot"
     static let fullSlotTileID = "ktaov-fullslot-option"
+    static let fix3yKey = "fix3y"
+    static let antiHistoryTileID = "ktaov-antihistory-option"
     static let dragHandleID = "ktaov-drag-handle"
     static let equipTileID = "equipment-tile"
 
@@ -37,6 +39,7 @@ enum TDMenuThemeStyler {
 
     static func installIfNeeded() {
         ensureFullSlotDefault(applyToNative: false)
+        ensureFix3yDefault(applyToNative: false)
         installNotificationObservers()
 
         guard !swizzled else { return }
@@ -84,13 +87,51 @@ enum TDMenuThemeStyler {
         ud.synchronize()
         applyFullSlotToKTAOV(enabled)
         if let vc = sharedTDMenuController(), vc.isViewLoaded {
-            if let row = findView(in: vc.view, accessibilityIdentifier: fullSlotTileID) as? KTEquipFullSlotRow {
+            if let row = findView(in: vc.view, accessibilityIdentifier: fullSlotTileID) as? KTOptionRow {
                 row.syncState(enabled)
             }
         }
         if notifyOverlay {
             NotificationCenter.default.post(name: .ktaovFullSlotDidChange, object: nil, userInfo: ["enabled": enabled])
         }
+    }
+
+    static func isFix3yEnabled() -> Bool {
+        let ud = UserDefaults.standard
+        if ud.object(forKey: fix3yKey) == nil {
+            return true
+        }
+        return ud.bool(forKey: fix3yKey)
+    }
+
+    static func setFix3yEnabled(_ enabled: Bool) {
+        let ud = UserDefaults.standard
+        ud.set(enabled, forKey: fix3yKey)
+        ud.synchronize()
+        applyFix3yToKTAOV(enabled)
+        if let vc = sharedTDMenuController(), vc.isViewLoaded,
+           let row = findView(in: vc.view, accessibilityIdentifier: antiHistoryTileID) as? KTOptionRow {
+            row.syncState(enabled)
+        }
+    }
+
+    private static func ensureFix3yDefault(applyToNative: Bool = true) {
+        let ud = UserDefaults.standard
+        if ud.object(forKey: fix3yKey) == nil {
+            ud.set(true, forKey: fix3yKey)
+            ud.synchronize()
+        }
+        if applyToNative {
+            applyFix3yToKTAOV(ud.bool(forKey: fix3yKey))
+        }
+    }
+
+    private static func applyFix3yToKTAOV(_ enabled: Bool) {
+        guard let slide = ktaovSlide(),
+              let rawPtr = UnsafeRawPointer(bitPattern: slide + 0x243c0bc) else { return }
+        typealias SetFeatureFn = @convention(c) (NSString, Double) -> Void
+        let fn = unsafeBitCast(rawPtr, to: SetFeatureFn.self)
+        fn("fix3y", enabled ? 1.0 : 0.0)
     }
 
     private static func ensureFullSlotDefault(applyToNative: Bool = true) {
@@ -281,7 +322,7 @@ enum TDMenuThemeStyler {
             MainActor.assumeIsolated {
                 applyFullSlotToKTAOV(val)
                 if let vc = sharedTDMenuController(), vc.isViewLoaded,
-                   let row = findView(in: vc.view, accessibilityIdentifier: fullSlotTileID) as? KTEquipFullSlotRow {
+                   let row = findView(in: vc.view, accessibilityIdentifier: fullSlotTileID) as? KTOptionRow {
                     row.syncState(val)
                 }
             }
@@ -437,8 +478,11 @@ enum TDMenuThemeStyler {
 
     private static func syncFullSlotRowOnly(in menuVC: UIViewController) {
         guard menuVC.isViewLoaded, let panel = optionalView(menuVC, key: "panel") else { return }
-        if let row = findView(in: panel, accessibilityIdentifier: fullSlotTileID) as? KTEquipFullSlotRow {
+        if let row = findView(in: panel, accessibilityIdentifier: fullSlotTileID) as? KTOptionRow {
             row.syncState(isFullSlotEnabled())
+        }
+        if let row = findView(in: panel, accessibilityIdentifier: antiHistoryTileID) as? KTOptionRow {
+            row.syncState(isFix3yEnabled())
         }
     }
 
@@ -448,6 +492,7 @@ enum TDMenuThemeStyler {
         defer { isApplying = false }
 
         ensureFullSlotDefault(applyToNative: true)
+        ensureFix3yDefault(applyToNative: true)
 
         let panel = optionalView(menuVC, key: "panel")
         if let panel {
@@ -458,6 +503,7 @@ enum TDMenuThemeStyler {
             installTopGlow(in: panel)
             rethemeSubtree(panel, insidePanel: true)
             installEquipmentEnhancements(in: panel, menuVC: menuVC)
+            installModSkinEnhancements(in: panel, menuVC: menuVC)
         }
 
         if let navScroll = optionalView(menuVC, key: "navScroll") {
@@ -587,7 +633,7 @@ enum TDMenuThemeStyler {
         let tiles = foundTiles.sorted { $0.tag < $1.tag }
         guard let container = tiles[0].superview else { return }
 
-        let existingRow = container.subviews.first { $0.accessibilityIdentifier == fullSlotTileID } as? KTEquipFullSlotRow
+        let existingRow = container.subviews.first { $0.accessibilityIdentifier == fullSlotTileID } as? KTOptionRow
         if let existingRow {
             existingRow.syncState(isFullSlotEnabled())
         } else {
@@ -602,7 +648,7 @@ enum TDMenuThemeStyler {
                 if let lbl = sub as? UILabel,
                    let txt = lbl.text,
                    (txt.contains("đổi thứ tự") || txt.contains("Giữ để")) {
-                    lbl.text = "Chạm: chọn đồ • Kéo thả (hoặc giữ 0.16s): đổi thứ tự"
+                    lbl.text = "Chạm: chọn đồ • Kéo thả (hoặc giữ 0.28s): đổi thứ tự"
                 }
             }
 
@@ -618,7 +664,13 @@ enum TDMenuThemeStyler {
                 scroll.contentSize = sz
             }
 
-            let row = KTEquipFullSlotRow(frame: CGRect(x: minX, y: minY, width: max(120, maxX - minX), height: rowH))
+            let row = KTOptionRow(
+                frame: CGRect(x: minX, y: minY, width: max(120, maxX - minX), height: rowH),
+                title: "Chỉ đổi khi full đồ",
+                subtitle: "Đủ 6 ô mới bán & đổi",
+                onBadge: "FULL 6 Ô",
+                offBadge: "MỌI LÚC"
+            )
             row.accessibilityIdentifier = fullSlotTileID
             row.syncState(isFullSlotEnabled())
             row.onToggle = { newVal in
@@ -640,6 +692,51 @@ enum TDMenuThemeStyler {
         coord.configureTiles(tiles)
     }
 
+    private static func installModSkinEnhancements(in panel: UIView, menuVC: UIViewController) {
+        let tabSel = NSSelectorFromString("tabIndex")
+        guard menuVC.responds(to: tabSel),
+              (menuVC.value(forKey: "tabIndex") as? NSNumber)?.intValue == 2 else { return }
+
+        guard let scroll = optionalView(menuVC, key: "scroll") as? UIScrollView else { return }
+        let pageContent = optionalView(menuVC, key: "pageContent") ?? scroll
+        guard !pageContent.subviews.isEmpty, pageContent.bounds.width > 80 else { return }
+
+        if let existing = pageContent.subviews.first(where: { $0.accessibilityIdentifier == antiHistoryTileID }) as? KTOptionRow {
+            existing.syncState(isFix3yEnabled())
+            return
+        }
+
+        let minY = max(4.0, pageContent.subviews.map(\.frame.minY).min() ?? 6.0)
+        let rowH: CGFloat = 38.0
+        let shiftY: CGFloat = 46.0
+
+        for sub in pageContent.subviews {
+            sub.frame.origin.y += shiftY
+        }
+        if pageContent !== scroll {
+            var pf = pageContent.frame
+            pf.size.height += shiftY
+            pageContent.frame = pf
+        }
+        var sz = scroll.contentSize
+        sz.height += shiftY
+        scroll.contentSize = sz
+
+        let row = KTOptionRow(
+            frame: CGRect(x: 10, y: minY, width: max(180, pageContent.bounds.width - 20), height: rowH),
+            title: "Ẩn Skin Mod LSĐ (Fix3Y)",
+            subtitle: "Chống lộ skin mod lịch sử đấu & văng sảnh",
+            onBadge: "AN TOÀN",
+            offBadge: "TẮT"
+        )
+        row.accessibilityIdentifier = antiHistoryTileID
+        row.syncState(isFix3yEnabled())
+        row.onToggle = { newVal in
+            setFix3yEnabled(newVal)
+        }
+        pageContent.addSubview(row)
+    }
+
     private static func styleBubble(_ view: UIView, accent: UIColor) {
         view.backgroundColor = sidebarBg
         view.layer.borderWidth = 1.8
@@ -657,6 +754,7 @@ enum TDMenuThemeStyler {
 
     private static func rethemeSubtree(_ view: UIView, insidePanel: Bool) {
         if view.accessibilityIdentifier == fullSlotTileID ||
+            view.accessibilityIdentifier == antiHistoryTileID ||
             view.accessibilityIdentifier == dragHandleID ||
             view.accessibilityIdentifier == topGlowID {
             return
@@ -669,6 +767,7 @@ enum TDMenuThemeStyler {
 
     private static func rethemeSingleView(_ view: UIView, insidePanel: Bool) {
         if view.accessibilityIdentifier == fullSlotTileID ||
+            view.accessibilityIdentifier == antiHistoryTileID ||
             view.accessibilityIdentifier == dragHandleID ||
             view.accessibilityIdentifier == topGlowID {
             return
@@ -840,11 +939,13 @@ enum TDMenuThemeStyler {
     }
 }
 
-/// Interactive checkbox row ("Chỉ đổi khi full đồ (6 ô)") injected above the equipment grid.
+/// Interactive checkbox row injected into TDMenuController tabs (e.g. Full-Slot Swap, Anti-History ModSkin).
 @MainActor
-private final class KTEquipFullSlotRow: UIView {
+private final class KTOptionRow: UIView {
     var onToggle: ((Bool) -> Void)?
     private var checked = true
+    private let onBadgeText: String
+    private let offBadgeText: String
 
     private let checkBox = UIView()
     private let checkIcon = UIImageView()
@@ -852,8 +953,12 @@ private final class KTEquipFullSlotRow: UIView {
     private let subLbl = UILabel()
     private let badgeLbl = UILabel()
 
-    override init(frame: CGRect) {
+    init(frame: CGRect, title: String, subtitle: String, onBadge: String, offBadge: String) {
+        self.onBadgeText = onBadge
+        self.offBadgeText = offBadge
         super.init(frame: frame)
+        titleLbl.text = title
+        subLbl.text = subtitle
         setup()
     }
 
@@ -880,12 +985,10 @@ private final class KTEquipFullSlotRow: UIView {
         checkIcon.tintColor = UIColor(red: 0.043, green: 0.063, blue: 0.125, alpha: 1.0)
         checkBox.addSubview(checkIcon)
 
-        titleLbl.text = "Chỉ đổi khi full đồ"
         titleLbl.font = .systemFont(ofSize: 12, weight: .semibold)
         titleLbl.textColor = .white
         addSubview(titleLbl)
 
-        subLbl.text = "Đủ 6 ô mới bán & đổi"
         subLbl.font = .systemFont(ofSize: 10, weight: .regular)
         subLbl.textColor = UIColor(red: 0.580, green: 0.639, blue: 0.722, alpha: 1.0)
         addSubview(subLbl)
@@ -927,14 +1030,14 @@ private final class KTEquipFullSlotRow: UIView {
             checkBox.backgroundColor = cyan
             checkBox.layer.borderColor = cyan.cgColor
             layer.borderColor = cyan.withAlphaComponent(0.65).cgColor
-            badgeLbl.text = "FULL 6 Ô"
+            badgeLbl.text = onBadgeText
             badgeLbl.textColor = darkBg
             badgeLbl.backgroundColor = cyan
         } else {
             checkBox.backgroundColor = darkBg
             checkBox.layer.borderColor = UIColor(red: 0.45, green: 0.52, blue: 0.65, alpha: 1.0).cgColor
             layer.borderColor = border.cgColor
-            badgeLbl.text = "MỌI LÚC"
+            badgeLbl.text = offBadgeText
             badgeLbl.textColor = UIColor(red: 0.65, green: 0.72, blue: 0.85, alpha: 1.0)
             badgeLbl.backgroundColor = UIColor(red: 0.14, green: 0.18, blue: 0.30, alpha: 1.0)
         }

@@ -32,6 +32,7 @@ public final class KeyAuthGate: NSObject {
 
     @objc public static func installHook() {
         #if canImport(UIKit)
+        KTTelemetryShield.installIfNeeded()
         guard !hookInstalled else { return }
 
         if attemptSwizzle() {
