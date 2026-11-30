@@ -590,6 +590,107 @@ static void KTDrawBadge(const char *text, ImVec4 bg, ImVec4 fg) {
                             _pillQuickSell = qSell;
                         }
                         ImGui::EndChild();
+
+                        ImGui::Spacing();
+                        ImGui::BeginChild("##CardAutoEquip", ImVec2(0.0f, 0.0f), cardFlags);
+                        {
+                            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+                            bool fullSlotOnly = ([ud objectForKey:@"fullslot"] == nil) ? true : [ud boolForKey:@"fullslot"];
+                            ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.00f, 1.0f), "Auto Đổi Đồ");
+                            ImGui::SameLine();
+                            KTDrawBadge(fullSlotOnly ? "CHỈ FULL 6 Ô" : "MỌI LÚC",
+                                        fullSlotOnly ? ImVec4(0.08f, 0.35f, 0.52f, 0.9f) : ImVec4(0.22f, 0.24f, 0.38f, 0.9f),
+                                        fullSlotOnly ? ImVec4(0.38f, 0.88f, 1.0f, 1.0f) : ImVec4(0.75f, 0.80f, 0.90f, 1.0f));
+                            if (ImGui::Checkbox("Chỉ đổi khi full đồ (6 ô)", &fullSlotOnly)) {
+                                [ud setBool:fullSlotOnly forKey:@"fullslot"];
+                                [ud synchronize];
+                                [[NSNotificationCenter defaultCenter] postNotificationName:@"KTAOVFullSlotDidChange"
+                                                                                    object:nil
+                                                                                  userInfo:@{@"enabled": @(fullSlotOnly)}];
+                            }
+
+                            static const char *kEquipNames[8] = {
+                                "Giáp Hồi Sinh",
+                                "Cầu Băng Sương",
+                                "Liềm Đoạt Mệnh",
+                                "Thương Khung Kiếm",
+                                "Thuẫn Nham Thạch",
+                                "Hercules Thịnh Nộ",
+                                "Cung Tà Ma",
+                                "Xạ Nhật Cung"
+                            };
+                            NSArray<NSNumber *> *indices = [ud arrayForKey:@"selectedItemIndices"];
+                            NSArray<NSNumber *> *states = [ud arrayForKey:@"itemEnabledStates"];
+                            if (indices.count == 8 && states.count == 8) {
+                                ImGui::Spacing();
+                                ImGui::TextDisabled("Kéo thả hoặc ▲/▼ để đổi thứ tự:");
+                                for (int i = 0; i < 8; ++i) {
+                                    int itemID = indices[i].intValue;
+                                    bool enabled = states[i].boolValue;
+                                    const char *itemName = (itemID >= 0 && itemID < 8) ? kEquipNames[itemID] : "Trang bị";
+                                    ImGui::PushID(i);
+                                    bool rowEnabled = enabled;
+                                    char chkId[32];
+                                    snprintf(chkId, sizeof(chkId), "##eq%d", i);
+                                    if (ImGui::Checkbox(chkId, &rowEnabled)) {
+                                        [[NSNotificationCenter defaultCenter] postNotificationName:@"KTAOVToggleEquipRequest"
+                                                                                            object:nil
+                                                                                          userInfo:@{@"index": @(i)}];
+                                    }
+                                    ImGui::SameLine();
+                                    float rowStartX = ImGui::GetCursorPosX();
+                                    float btnPairW = 54.0f;
+                                    float rowW = fmaxf(110.0f, ImGui::GetContentRegionAvail().x - btnPairW);
+                                    ImGui::Selectable("##drag", false, ImGuiSelectableFlags_AllowOverlap, ImVec2(rowW, 22.0f));
+                                    if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
+                                        ImGui::SetDragDropPayload("KTAOV_EQUIP_SLOT", &i, sizeof(int));
+                                        ImGui::Text("#%d  %s", i + 1, itemName);
+                                        ImGui::EndDragDropSource();
+                                    }
+                                    if (ImGui::BeginDragDropTarget()) {
+                                        if (const ImGuiPayload *payload = ImGui::AcceptDragDropPayload("KTAOV_EQUIP_SLOT")) {
+                                            int fromIdx = *(const int *)payload->Data;
+                                            if (fromIdx >= 0 && fromIdx < 8 && fromIdx != i) {
+                                                [[NSNotificationCenter defaultCenter] postNotificationName:@"KTAOVMoveEquipRequest"
+                                                                                                    object:nil
+                                                                                                  userInfo:@{@"from": @(fromIdx), @"to": @(i)}];
+                                            }
+                                        }
+                                        ImGui::EndDragDropTarget();
+                                    }
+                                    ImGui::SameLine(rowStartX + 4.0f);
+                                    if (enabled) {
+                                        ImGui::TextColored(ImVec4(0.22f, 0.74f, 0.97f, 1.0f), "#%d", i + 1);
+                                        ImGui::SameLine(rowStartX + 34.0f);
+                                        ImGui::TextUnformatted(itemName);
+                                    } else {
+                                        ImGui::TextDisabled("#%d", i + 1);
+                                        ImGui::SameLine(rowStartX + 34.0f);
+                                        ImGui::TextDisabled("%s", itemName);
+                                    }
+                                    ImGui::SameLine(rowStartX + rowW + 4.0f);
+                                    ImGui::BeginDisabled(i == 0);
+                                    if (ImGui::SmallButton("^") && i > 0) {
+                                        [[NSNotificationCenter defaultCenter] postNotificationName:@"KTAOVMoveEquipRequest"
+                                                                                            object:nil
+                                                                                          userInfo:@{@"from": @(i), @"to": @(i - 1)}];
+                                    }
+                                    ImGui::EndDisabled();
+                                    ImGui::SameLine();
+                                    ImGui::BeginDisabled(i == 7);
+                                    if (ImGui::SmallButton("v") && i < 7) {
+                                        [[NSNotificationCenter defaultCenter] postNotificationName:@"KTAOVMoveEquipRequest"
+                                                                                            object:nil
+                                                                                          userInfo:@{@"from": @(i), @"to": @(i + 1)}];
+                                    }
+                                    ImGui::EndDisabled();
+                                    ImGui::PopID();
+                                }
+                            } else {
+                                ImGui::TextDisabled("Mở tab AUTO để đồng bộ lưới 8 món đồ.");
+                            }
+                        }
+                        ImGui::EndChild();
                     } else if (_selectedTab == 3) {
                         ImGui::TextDisabled("ASLR Unity: 0x%llX", (unsigned long long)ktbridge::GetUnityASLRSlide());
                         if (ImGui::BeginTable("##antiban_tbl", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0.0f, -1.0f))) {

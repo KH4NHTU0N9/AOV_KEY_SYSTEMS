@@ -3,11 +3,26 @@
 import ObjectiveC
 import UIKit
 
-/// Applies Midnight Indigo + Cyan Dark Glass styling to KTAOV.framework's TDMenuController at runtime.
+extension Notification.Name {
+    static let ktaovFullSlotDidChange = Notification.Name("KTAOVFullSlotDidChange")
+    static let ktaovEquipmentOrderDidChange = Notification.Name("KTAOVEquipmentOrderDidChange")
+    static let ktaovMoveEquipRequest = Notification.Name("KTAOVMoveEquipRequest")
+    static let ktaovToggleEquipRequest = Notification.Name("KTAOVToggleEquipRequest")
+}
+
+/// Applies Midnight Indigo + Cyan Dark Glass styling, drag-and-drop equipment reordering,
+/// and the "Chỉ đổi khi full đồ" checkbox option to KTAOV.framework's TDMenuController at runtime.
 @MainActor
 enum TDMenuThemeStyler {
     private static var swizzled = false
+    private static var observersInstalled = false
     private static var isApplying = false
+    private static var coordAssocKey: UInt8 = 0
+
+    static let fullSlotKey = "fullslot"
+    static let fullSlotTileID = "ktaov-fullslot-option"
+    static let dragHandleID = "ktaov-drag-handle"
+    static let equipTileID = "equipment-tile"
 
     private static let panelBg = UIColor(red: 0.055, green: 0.075, blue: 0.145, alpha: 0.96)
     private static let sidebarBg = UIColor(red: 0.043, green: 0.063, blue: 0.125, alpha: 0.98)
@@ -18,6 +33,9 @@ enum TDMenuThemeStyler {
     private static let ruleStroke = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.24)
 
     static func installIfNeeded() {
+        ensureFullSlotDefault()
+        installNotificationObservers()
+
         guard !swizzled else { return }
         swizzled = true
 
@@ -35,14 +53,190 @@ enum TDMenuThemeStyler {
     }
 
     static func applyToSharedTDMenu() {
-        guard let tdClass: AnyClass = objc_getClass("TDMenuController") as? AnyClass else { return }
-        let sharedSel = NSSelectorFromString("shared")
-        guard (tdClass as AnyObject).responds(to: sharedSel),
-              let sharedObj = (tdClass as AnyObject).perform(sharedSel)?.takeUnretainedValue() as? UIViewController else {
-            return
-        }
-        applyTheme(to: sharedObj)
+        guard let sharedVC = sharedTDMenuController() else { return }
+        applyTheme(to: sharedVC)
     }
+
+    private static func sharedTDMenuController() -> UIViewController? {
+        guard let tdClass: AnyClass = objc_getClass("TDMenuController") as? AnyClass else { return nil }
+        let sharedSel = NSSelectorFromString("shared")
+        guard (tdClass as AnyObject).responds(to: sharedSel) else { return nil }
+        return (tdClass as AnyObject).perform(sharedSel)?.takeUnretainedValue() as? UIViewController
+    }
+
+    // MARK: - Full-Slot Option & KTAOV Runtime Bridge
+
+    static func isFullSlotEnabled() -> Bool {
+        let ud = UserDefaults.standard
+        if ud.object(forKey: fullSlotKey) == nil {
+            return true
+        }
+        return ud.bool(forKey: fullSlotKey)
+    }
+
+    static func setFullSlotEnabled(_ enabled: Bool, notifyOverlay: Bool = true) {
+        let ud = UserDefaults.standard
+        ud.set(enabled, forKey: fullSlotKey)
+        ud.synchronize()
+        applyFullSlotToKTAOV(enabled)
+        if let vc = sharedTDMenuController(), vc.isViewLoaded {
+            if let row = findView(in: vc.view, accessibilityIdentifier: fullSlotTileID) as? KTEquipFullSlotRow {
+                row.syncState(enabled)
+            }
+        }
+        if notifyOverlay {
+            NotificationCenter.default.post(name: .ktaovFullSlotDidChange, object: nil, userInfo: ["enabled": enabled])
+        }
+    }
+
+    private static func ensureFullSlotDefault() {
+        let ud = UserDefaults.standard
+        if ud.object(forKey: fullSlotKey) == nil {
+            ud.set(true, forKey: fullSlotKey)
+            ud.synchronize()
+        }
+        applyFullSlotToKTAOV(ud.bool(forKey: fullSlotKey))
+    }
+
+    private static func ktaovSlide() -> UInt? {
+        guard let tdClass: AnyClass = objc_getClass("TDMenuController") as? AnyClass else { return nil }
+        let heldSel = NSSelectorFromString("equipmentHeld:")
+        guard let method = class_getInstanceMethod(tdClass, heldSel) else { return nil }
+        let impAddr = UInt(bitPattern: method_getImplementation(method))
+        let kEquipmentHeldOffset: UInt = 0x24275b8
+        guard impAddr > kEquipmentHeldOffset else { return nil }
+        let slide = impAddr - kEquipmentHeldOffset
+        // Mach-O ASLR slide is always page-aligned (4KB / 16KB)
+        guard (slide & 0xFFF) == 0 else { return nil }
+        return slide
+    }
+
+    private static func ktaovConfigPointer() -> UnsafeMutablePointer<UInt8>? {
+        guard let slide = ktaovSlide() else { return nil }
+        let fnAddr = slide + 0x2433fe4
+        guard let rawPtr = UnsafeRawPointer(bitPattern: fnAddr) else { return nil }
+        typealias GetCfgFn = @convention(c) () -> UnsafeMutablePointer<UInt8>?
+        let fn = unsafeBitCast(rawPtr, to: GetCfgFn.self)
+        return fn()
+    }
+
+    private static func applyFullSlotToKTAOV(_ enabled: Bool) {
+        guard let cfg = ktaovConfigPointer() else { return }
+        // AutoEquipmentConfig + 0x02 == fullslot byte
+        cfg[2] = enabled ? 1 : 0
+    }
+
+    static func reorderEquipment(from fromIdx: Int, to toIdx: Int, on menuVC: UIViewController? = nil, rebuild: Bool = true) {
+        guard (0..<8).contains(fromIdx), (0..<8).contains(toIdx), fromIdx != toIdx else { return }
+
+        var usedNative = false
+        if let slide = ktaovSlide(),
+           let rawPtr = UnsafeRawPointer(bitPattern: slide + 0x243f598) {
+            typealias MoveFn = @convention(c) (Int, Int) -> Void
+            let fn = unsafeBitCast(rawPtr, to: MoveFn.self)
+            fn(fromIdx, toIdx)
+            usedNative = true
+        }
+
+        if !usedNative {
+            let ud = UserDefaults.standard
+            var indices = (ud.array(forKey: "selectedItemIndices") as? [Int]) ?? Array(0..<8)
+            var states = (ud.array(forKey: "itemEnabledStates") as? [Bool]) ?? Array(repeating: true, count: 8)
+            if indices.count == 8 && states.count == 8 {
+                let movedIdx = indices.remove(at: fromIdx)
+                let movedState = states.remove(at: fromIdx)
+                indices.insert(movedIdx, at: toIdx)
+                states.insert(movedState, at: toIdx)
+                ud.set(indices, forKey: "selectedItemIndices")
+                ud.set(states, forKey: "itemEnabledStates")
+                ud.synchronize()
+            }
+        }
+
+        if rebuild, let targetVC = menuVC ?? sharedTDMenuController() {
+            let buildSel = NSSelectorFromString("buildPage")
+            if targetVC.responds(to: buildSel) {
+                _ = targetVC.perform(buildSel)
+            }
+        }
+
+        NotificationCenter.default.post(name: .ktaovEquipmentOrderDidChange, object: nil)
+    }
+
+    static func toggleEquipment(at index: Int, rebuild: Bool = true) {
+        guard (0..<8).contains(index) else { return }
+        if let cfg = ktaovConfigPointer() {
+            let cur = cfg[0x24 + index] != 0
+            let nextVal: UInt8 = cur ? 0 : 1
+            cfg[0x24 + index] = nextVal
+            let ud = UserDefaults.standard
+            var states = (ud.array(forKey: "itemEnabledStates") as? [Bool]) ?? Array(repeating: false, count: 8)
+            if states.count == 8 {
+                states[index] = (nextVal != 0)
+                ud.set(states, forKey: "itemEnabledStates")
+                ud.synchronize()
+            }
+        } else {
+            let ud = UserDefaults.standard
+            var states = (ud.array(forKey: "itemEnabledStates") as? [Bool]) ?? Array(repeating: false, count: 8)
+            if states.count == 8 {
+                states[index].toggle()
+                ud.set(states, forKey: "itemEnabledStates")
+                ud.synchronize()
+            }
+        }
+        if rebuild, let targetVC = sharedTDMenuController() {
+            let buildSel = NSSelectorFromString("buildPage")
+            if targetVC.responds(to: buildSel) {
+                _ = targetVC.perform(buildSel)
+            }
+        }
+    }
+
+    private static func installNotificationObservers() {
+        guard !observersInstalled else { return }
+        observersInstalled = true
+
+        NotificationCenter.default.addObserver(
+            forName: .ktaovFullSlotDidChange,
+            object: nil,
+            queue: .main
+        ) { note in
+            guard let val = note.userInfo?["enabled"] as? Bool else { return }
+            MainActor.assumeIsolated {
+                applyFullSlotToKTAOV(val)
+                if let vc = sharedTDMenuController(), vc.isViewLoaded,
+                   let row = findView(in: vc.view, accessibilityIdentifier: fullSlotTileID) as? KTEquipFullSlotRow {
+                    row.syncState(val)
+                }
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: .ktaovMoveEquipRequest,
+            object: nil,
+            queue: .main
+        ) { note in
+            guard let fromIdx = note.userInfo?["from"] as? Int,
+                  let toIdx = note.userInfo?["to"] as? Int else { return }
+            MainActor.assumeIsolated {
+                reorderEquipment(from: fromIdx, to: toIdx, on: sharedTDMenuController(), rebuild: true)
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: .ktaovToggleEquipRequest,
+            object: nil,
+            queue: .main
+        ) { note in
+            guard let idx = note.userInfo?["index"] as? Int else { return }
+            MainActor.assumeIsolated {
+                toggleEquipment(at: idx, rebuild: true)
+            }
+        }
+    }
+
+    // MARK: - Method Swizzles
 
     private static func swizzleVoidNoArg(cls: AnyClass, selectorName: String) {
         let sel = NSSelectorFromString(selectorName)
@@ -133,10 +327,14 @@ enum TDMenuThemeStyler {
         method_setImplementation(method, imp_implementationWithBlock(block))
     }
 
+    // MARK: - Theme + AutoEquipment UI Injection
+
     static func applyTheme(to menuVC: UIViewController) {
         guard !isApplying, menuVC.isViewLoaded else { return }
         isApplying = true
         defer { isApplying = false }
+
+        ensureFullSlotDefault()
 
         let panel = optionalView(menuVC, key: "panel")
         if let panel {
@@ -145,6 +343,7 @@ enum TDMenuThemeStyler {
             panel.layer.borderWidth = 1.25
             panel.layer.borderColor = cyanAccent.withAlphaComponent(0.55).cgColor
             rethemeSubtree(panel, insidePanel: true)
+            installEquipmentEnhancements(in: panel, menuVC: menuVC)
         }
 
         if let headerRule = optionalView(menuVC, key: "headerRule") {
@@ -171,6 +370,67 @@ enum TDMenuThemeStyler {
         }
     }
 
+    private static func installEquipmentEnhancements(in panel: UIView, menuVC: UIViewController) {
+        var foundTiles: [UIView] = []
+        collectViews(in: panel, matchingID: equipTileID, into: &foundTiles)
+        guard !foundTiles.isEmpty else { return }
+
+        let tiles = foundTiles.sorted { $0.tag < $1.tag }
+        guard let container = tiles[0].superview else { return }
+
+        let existingRow = container.subviews.first { $0.accessibilityIdentifier == fullSlotTileID } as? KTEquipFullSlotRow
+        if let existingRow {
+            existingRow.syncState(isFullSlotEnabled())
+        } else {
+            let minY = tiles.map(\.frame.minY).min() ?? 0
+            let minX = tiles.map(\.frame.minX).min() ?? 12
+            let maxX = tiles.map(\.frame.maxX).max() ?? max(220, container.bounds.width - 12)
+            let rowH: CGFloat = 38.0
+            let shiftY: CGFloat = 46.0
+
+            // Update helper note text above the grid if present
+            for sub in container.subviews {
+                if let lbl = sub as? UILabel,
+                   let txt = lbl.text,
+                   (txt.contains("đổi thứ tự") || txt.contains("Giữ để")) {
+                    lbl.text = "Chạm: chọn đồ • Kéo thả (hoặc giữ 0.16s): đổi thứ tự"
+                }
+            }
+
+            // Shift grid tiles and anything below down once to make room for the checkbox option
+            for sub in container.subviews {
+                if sub.frame.minY >= minY - 1.0 {
+                    sub.frame.origin.y += shiftY
+                }
+            }
+            if let scroll = container as? UIScrollView {
+                var sz = scroll.contentSize
+                sz.height += shiftY
+                scroll.contentSize = sz
+            }
+
+            let row = KTEquipFullSlotRow(frame: CGRect(x: minX, y: minY, width: max(120, maxX - minX), height: rowH))
+            row.accessibilityIdentifier = fullSlotTileID
+            row.syncState(isFullSlotEnabled())
+            row.onToggle = { newVal in
+                setFullSlotEnabled(newVal)
+            }
+            container.addSubview(row)
+        }
+
+        // Set up or refresh drag-and-drop coordinator for the 8 equipment tiles
+        let coord: KTEquipDragCoordinator
+        if let existing = objc_getAssociatedObject(container, &coordAssocKey) as? KTEquipDragCoordinator {
+            coord = existing
+        } else {
+            coord = KTEquipDragCoordinator()
+            objc_setAssociatedObject(container, &coordAssocKey, coord, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        }
+        coord.menuVC = menuVC
+        coord.container = container
+        coord.configureTiles(tiles)
+    }
+
     private static func styleBubble(_ view: UIView, accent: UIColor) {
         view.layer.borderWidth = 1.5
         view.layer.borderColor = accent.withAlphaComponent(0.85).cgColor
@@ -182,6 +442,9 @@ enum TDMenuThemeStyler {
     }
 
     private static func rethemeSubtree(_ view: UIView, insidePanel: Bool) {
+        if view.accessibilityIdentifier == fullSlotTileID || view.accessibilityIdentifier == dragHandleID {
+            return
+        }
         rethemeSingleView(view, insidePanel: insidePanel)
         for sub in view.subviews {
             rethemeSubtree(sub, insidePanel: insidePanel)
@@ -189,6 +452,9 @@ enum TDMenuThemeStyler {
     }
 
     private static func rethemeSingleView(_ view: UIView, insidePanel: Bool) {
+        if view.accessibilityIdentifier == fullSlotTileID || view.accessibilityIdentifier == dragHandleID {
+            return
+        }
         if let sw = view as? UISwitch {
             sw.onTintColor = cyanAccent
             sw.tintColor = borderStroke
@@ -235,17 +501,11 @@ enum TDMenuThemeStyler {
     }
 
     private static func rethemeLayer(_ layer: CALayer) {
-        if let cgBg = layer.backgroundColor {
-            let col = UIColor(cgColor: cgBg)
-            if isGreenish(col) {
-                layer.backgroundColor = cyanAccent.cgColor
-            }
+        if let cgBg = layer.backgroundColor, isGreenish(UIColor(cgColor: cgBg)) {
+            layer.backgroundColor = cyanAccent.cgColor
         }
-        if let cgBorder = layer.borderColor {
-            let col = UIColor(cgColor: cgBorder)
-            if isGreenish(col) {
-                layer.borderColor = cyanAccent.withAlphaComponent(0.75).cgColor
-            }
+        if let cgBorder = layer.borderColor, isGreenish(UIColor(cgColor: cgBorder)) {
+            layer.borderColor = cyanAccent.withAlphaComponent(0.75).cgColor
         }
         if let shape = layer as? CAShapeLayer {
             if let fill = shape.fillColor, isGreenish(UIColor(cgColor: fill)) {
@@ -295,6 +555,23 @@ enum TDMenuThemeStyler {
         return g > 0.35 && (g - r) > 0.12 && (g - b) > 0.10
     }
 
+    private static func collectViews(in root: UIView, matchingID id: String, into result: inout [UIView]) {
+        if root.accessibilityIdentifier == id {
+            result.append(root)
+        }
+        for sub in root.subviews {
+            collectViews(in: sub, matchingID: id, into: &result)
+        }
+    }
+
+    private static func findView(in root: UIView, accessibilityIdentifier id: String) -> UIView? {
+        if root.accessibilityIdentifier == id { return root }
+        for sub in root.subviews {
+            if let hit = findView(in: sub, accessibilityIdentifier: id) { return hit }
+        }
+        return nil
+    }
+
     private static func optionalView(_ obj: NSObject, key: String) -> UIView? {
         let sel = NSSelectorFromString(key)
         guard obj.responds(to: sel) else { return nil }
@@ -305,6 +582,309 @@ enum TDMenuThemeStyler {
         let sel = NSSelectorFromString(key)
         guard obj.responds(to: sel) else { return nil }
         return obj.value(forKey: key) as? [Any]
+    }
+}
+
+/// Interactive checkbox row ("Chỉ đổi khi full đồ (6 ô)") injected above the equipment grid.
+@MainActor
+private final class KTEquipFullSlotRow: UIView {
+    var onToggle: ((Bool) -> Void)?
+    private var checked = true
+
+    private let checkBox = UIView()
+    private let checkIcon = UIImageView()
+    private let titleLbl = UILabel()
+    private let subLbl = UILabel()
+    private let badgeLbl = UILabel()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    private func setup() {
+        backgroundColor = UIColor(red: 0.086, green: 0.118, blue: 0.220, alpha: 0.96)
+        layer.cornerRadius = 10
+        layer.borderWidth = 1.0
+        layer.borderColor = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.55).cgColor
+        isUserInteractionEnabled = true
+
+        checkBox.layer.cornerRadius = 5
+        checkBox.layer.borderWidth = 1.4
+        addSubview(checkBox)
+
+        if #available(iOS 13.0, *) {
+            let cfg = UIImage.SymbolConfiguration(pointSize: 11, weight: .bold)
+            checkIcon.image = UIImage(systemName: "checkmark", withConfiguration: cfg)
+        }
+        checkIcon.contentMode = .scaleAspectFit
+        checkIcon.tintColor = UIColor(red: 0.043, green: 0.063, blue: 0.125, alpha: 1.0)
+        checkBox.addSubview(checkIcon)
+
+        titleLbl.text = "Chỉ đổi khi full đồ"
+        titleLbl.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLbl.textColor = .white
+        addSubview(titleLbl)
+
+        subLbl.text = "Đủ 6 ô mới bán & đổi"
+        subLbl.font = .systemFont(ofSize: 10, weight: .regular)
+        subLbl.textColor = UIColor(red: 0.580, green: 0.639, blue: 0.722, alpha: 1.0)
+        addSubview(subLbl)
+
+        badgeLbl.font = .systemFont(ofSize: 10, weight: .bold)
+        badgeLbl.textAlignment = .center
+        badgeLbl.layer.cornerRadius = 6
+        badgeLbl.layer.masksToBounds = true
+        addSubview(badgeLbl)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        addGestureRecognizer(tap)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let h = bounds.height
+        let w = bounds.width
+        checkBox.frame = CGRect(x: 10, y: (h - 20) * 0.5, width: 20, height: 20)
+        checkIcon.frame = checkBox.bounds.insetBy(dx: 3, dy: 3)
+
+        let badgeW: CGFloat = 62
+        badgeLbl.frame = CGRect(x: w - badgeW - 10, y: (h - 20) * 0.5, width: badgeW, height: 20)
+
+        let textX: CGFloat = 38
+        let textW = max(60, w - textX - badgeW - 16)
+        titleLbl.frame = CGRect(x: textX, y: 4, width: textW, height: 15)
+        subLbl.frame = CGRect(x: textX, y: 20, width: textW, height: 13)
+    }
+
+    func syncState(_ value: Bool) {
+        checked = value
+        let cyan = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 1.0)
+        let darkBg = UIColor(red: 0.043, green: 0.063, blue: 0.125, alpha: 1.0)
+        let border = UIColor(red: 0.165, green: 0.216, blue: 0.369, alpha: 1.0)
+
+        checkIcon.isHidden = !checked
+        if checked {
+            checkBox.backgroundColor = cyan
+            checkBox.layer.borderColor = cyan.cgColor
+            layer.borderColor = cyan.withAlphaComponent(0.65).cgColor
+            badgeLbl.text = "FULL 6 Ô"
+            badgeLbl.textColor = darkBg
+            badgeLbl.backgroundColor = cyan
+        } else {
+            checkBox.backgroundColor = darkBg
+            checkBox.layer.borderColor = UIColor(red: 0.45, green: 0.52, blue: 0.65, alpha: 1.0).cgColor
+            layer.borderColor = border.cgColor
+            badgeLbl.text = "MỌI LÚC"
+            badgeLbl.textColor = UIColor(red: 0.65, green: 0.72, blue: 0.85, alpha: 1.0)
+            badgeLbl.backgroundColor = UIColor(red: 0.14, green: 0.18, blue: 0.30, alpha: 1.0)
+        }
+    }
+
+    @objc private func handleTap() {
+        let next = !checked
+        syncState(next)
+        onToggle?(next)
+    }
+}
+
+/// Manages drag-and-drop reordering across the 8 equipment tiles inside TDMenuController.
+@MainActor
+private final class KTEquipDragCoordinator: NSObject {
+    weak var menuVC: UIViewController?
+    weak var container: UIView?
+
+    private var tiles: [UIView] = []
+    private var slotFrames: [CGRect] = []
+    private var isDragging = false
+    private var fromIndex = 0
+    private var targetIndex = 0
+    private var grabOffset: CGPoint = .zero
+    private var floatingView: UIView?
+    private var placeholderView: UIView?
+    private var activeTile: UIView?
+
+    func configureTiles(_ orderedTiles: [UIView]) {
+        tiles = orderedTiles
+        slotFrames = orderedTiles.map(\.frame)
+
+        for tile in orderedTiles {
+            // Remove KTAOV's legacy UILongPressGestureRecognizer ("Chuyển đồ đến vị trí") popup
+            if let existing = tile.gestureRecognizers {
+                for gr in existing where gr is UILongPressGestureRecognizer && gr.view === tile {
+                    tile.removeGestureRecognizer(gr)
+                }
+            }
+
+            let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleDrag(_:)))
+            lp.minimumPressDuration = 0.16
+            lp.allowableMovement = 26
+            tile.addGestureRecognizer(lp)
+
+            // Also attach a crisp top-right drag handle ("≡") with 0s-delay UIPanGestureRecognizer
+            if tile.subviews.first(where: { $0.accessibilityIdentifier == TDMenuThemeStyler.dragHandleID }) == nil {
+                let handle = UIView(frame: CGRect(x: max(0, tile.bounds.width - 24), y: 3, width: 21, height: 18))
+                handle.accessibilityIdentifier = TDMenuThemeStyler.dragHandleID
+                handle.backgroundColor = UIColor(red: 0.055, green: 0.085, blue: 0.18, alpha: 0.85)
+                handle.layer.cornerRadius = 5
+                handle.layer.borderWidth = 0.75
+                handle.layer.borderColor = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.45).cgColor
+                handle.autoresizingMask = [.flexibleLeftMargin, .flexibleBottomMargin]
+                handle.isUserInteractionEnabled = true
+
+                if #available(iOS 13.0, *) {
+                    let icon = UIImageView(frame: handle.bounds.insetBy(dx: 4, dy: 3))
+                    let cfg = UIImage.SymbolConfiguration(pointSize: 9, weight: .bold)
+                    icon.image = UIImage(systemName: "line.3.horizontal", withConfiguration: cfg)
+                    icon.contentMode = .scaleAspectFit
+                    icon.tintColor = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.92)
+                    handle.addSubview(icon)
+                }
+
+                let pan = UIPanGestureRecognizer(target: self, action: #selector(handleDrag(_:)))
+                handle.addGestureRecognizer(pan)
+                tile.addSubview(handle)
+            }
+        }
+    }
+
+    @objc func handleDrag(_ gr: UIGestureRecognizer) {
+        guard let container, tiles.count >= 2, slotFrames.count == tiles.count else { return }
+
+        let sourceTile: UIView?
+        if gr.view?.accessibilityIdentifier == TDMenuThemeStyler.dragHandleID {
+            sourceTile = gr.view?.superview
+        } else {
+            sourceTile = gr.view
+        }
+        guard let tile = sourceTile, let idx = tiles.firstIndex(where: { $0 === tile }) else { return }
+
+        let pt = gr.location(in: container)
+
+        switch gr.state {
+        case .began:
+            guard !isDragging else { return }
+            isDragging = true
+            fromIndex = idx
+            targetIndex = idx
+            activeTile = tile
+
+            if let scroll = container as? UIScrollView {
+                scroll.isScrollEnabled = false
+            }
+
+            let ph = UIView(frame: slotFrames[idx])
+            ph.backgroundColor = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.10)
+            ph.layer.cornerRadius = max(8, tile.layer.cornerRadius)
+            ph.layer.borderWidth = 1.6
+            ph.layer.borderColor = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.85).cgColor
+            container.insertSubview(ph, at: 0)
+            placeholderView = ph
+
+            let snap = tile.snapshotView(afterScreenUpdates: false) ?? UIView(frame: tile.frame)
+            snap.frame = tile.frame
+            snap.layer.cornerRadius = max(8, tile.layer.cornerRadius)
+            snap.layer.borderWidth = 2.0
+            snap.layer.borderColor = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 1.0).cgColor
+            snap.layer.shadowColor = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 1.0).cgColor
+            snap.layer.shadowOpacity = 0.65
+            snap.layer.shadowRadius = 10
+            snap.layer.shadowOffset = .zero
+            container.addSubview(snap)
+            floatingView = snap
+
+            grabOffset = CGPoint(x: tile.center.x - pt.x, y: tile.center.y - pt.y)
+            tile.alpha = 0.06
+
+            UIView.animate(withDuration: 0.12) {
+                snap.transform = CGAffineTransform(scaleX: 1.07, y: 1.07)
+            }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+        case .changed:
+            guard isDragging, let snap = floatingView else { return }
+            let center = CGPoint(x: pt.x + grabOffset.x, y: pt.y + grabOffset.y)
+            snap.center = center
+
+            var best = targetIndex
+            var bestDistSq = CGFloat.greatestFiniteMagnitude
+            for (i, f) in slotFrames.enumerated() {
+                let dx = center.x - f.midX
+                let dy = center.y - f.midY
+                let d2 = dx * dx + dy * dy
+                if d2 < bestDistSq {
+                    bestDistSq = d2
+                    best = i
+                }
+            }
+
+            if best != targetIndex {
+                targetIndex = best
+                animatePreviewShift(from: fromIndex, to: best)
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
+
+        case .ended, .cancelled, .failed:
+            guard isDragging else { return }
+            isDragging = false
+
+            if let scroll = container as? UIScrollView {
+                scroll.isScrollEnabled = true
+            }
+
+            let commit = (gr.state == .ended) && (targetIndex != fromIndex)
+            let finalIdx = (gr.state == .ended) ? targetIndex : fromIndex
+            let destFrame = slotFrames[finalIdx]
+            let snap = floatingView
+            let ph = placeholderView
+            let orig = activeTile
+            let startFrom = fromIndex
+            let vc = menuVC
+
+            floatingView = nil
+            placeholderView = nil
+            activeTile = nil
+
+            UIView.animate(withDuration: 0.14, delay: 0, options: [.curveEaseOut]) {
+                snap?.transform = .identity
+                snap?.frame = destFrame
+            } completion: { _ in
+                snap?.removeFromSuperview()
+                ph?.removeFromSuperview()
+                orig?.alpha = 1.0
+                if commit {
+                    TDMenuThemeStyler.reorderEquipment(from: startFrom, to: finalIdx, on: vc, rebuild: true)
+                } else {
+                    for (i, t) in self.tiles.enumerated() where i < self.slotFrames.count {
+                        t.frame = self.slotFrames[i]
+                    }
+                }
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func animatePreviewShift(from oldIdx: Int, to newIdx: Int) {
+        UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+            self.placeholderView?.frame = self.slotFrames[newIdx]
+            for (i, t) in self.tiles.enumerated() where i != oldIdx && i < self.slotFrames.count {
+                let previewSlot: Int
+                if oldIdx < newIdx && i > oldIdx && i <= newIdx {
+                    previewSlot = i - 1
+                } else if oldIdx > newIdx && i >= newIdx && i < oldIdx {
+                    previewSlot = i + 1
+                } else {
+                    previewSlot = i
+                }
+                t.frame = self.slotFrames[previewSlot]
+            }
+        }
     }
 }
 #endif
