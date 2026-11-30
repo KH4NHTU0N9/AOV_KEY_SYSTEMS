@@ -6,13 +6,13 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 import crypto
 import db
-from config import get_admin_token
+from config import get_admin_token, trust_proxy_headers
 
 
 @asynccontextmanager
@@ -55,12 +55,30 @@ class ExtendRequest(BaseModel):
 
 _RATE_LOCK = threading.Lock()
 _RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
+_RATE_LAST_PRUNE: float = 0.0
+_RATE_PRUNE_INTERVAL_SEC: float = 300.0
+
+
+def _prune_rate_buckets(now: float, window_sec: int = 60) -> None:
+    """Remove expired timestamps and empty buckets. Caller must hold _RATE_LOCK."""
+    stale_keys: list[str] = []
+    for k, dq in _RATE_BUCKETS.items():
+        while dq and now - dq[0] > window_sec:
+            dq.popleft()
+        if not dq:
+            stale_keys.append(k)
+    for k in stale_keys:
+        del _RATE_BUCKETS[k]
 
 
 def _enforce_rate_limit(scope: str, key: str, limit: int, window_sec: int = 60) -> None:
+    global _RATE_LAST_PRUNE
     now = time.monotonic()
     bucket_key = f"{scope}:{key}"
     with _RATE_LOCK:
+        if now - _RATE_LAST_PRUNE >= _RATE_PRUNE_INTERVAL_SEC:
+            _prune_rate_buckets(now, window_sec=window_sec)
+            _RATE_LAST_PRUNE = now
         dq = _RATE_BUCKETS[bucket_key]
         while dq and now - dq[0] > window_sec:
             dq.popleft()
@@ -69,8 +87,18 @@ def _enforce_rate_limit(scope: str, key: str, limit: int, window_sec: int = 60) 
         dq.append(now)
 
 
+def get_client_ip(request: Request) -> str:
+    if trust_proxy_headers():
+        fwd = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for") or ""
+        if fwd:
+            first_ip = fwd.split(",")[0].strip()
+            if first_ip:
+                return first_ip
+    return request.client.host if request.client else "unknown"
+
+
 def require_admin(request: Request, x_admin_token: str | None = Header(default=None)) -> str:
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(request)
     _enforce_rate_limit("admin", client_ip, limit=180, window_sec=60)
     expected = get_admin_token()
     if not x_admin_token or not hmac.compare_digest(x_admin_token.strip(), expected):
@@ -83,6 +111,11 @@ def admin_ui():
     return FileResponse(STATIC_DIR / "admin.html")
 
 
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
+
+
 @app.get("/api/v1/public-key")
 def get_public_key():
     _, pub_b64 = crypto.ensure_keypair()
@@ -91,7 +124,7 @@ def get_public_key():
 
 @app.post("/api/v1/verify")
 def verify_license(body: VerifyRequest, request: Request):
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(request)
     _enforce_rate_limit("verify", client_ip, limit=60, window_sec=60)
     ok, status_code, message, record = db.verify_and_bind_key(
         license_key=body.key,
@@ -173,5 +206,5 @@ def admin_delete_key(license_key: str):
 
 
 @app.get("/api/admin/logs", dependencies=[Depends(require_admin)])
-def admin_list_logs(limit: int = 50):
+def admin_list_logs(limit: int = Query(default=50, ge=1, le=500)):
     return {"logs": db.list_logs(limit)}

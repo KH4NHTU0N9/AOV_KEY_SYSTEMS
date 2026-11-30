@@ -207,37 +207,63 @@ public final class LicenseClient {
     }
 
     #if canImport(UIKit)
+    @MainActor
+    private static func findActiveWindow() -> UIWindow? {
+        let pick: ([UIWindow]) -> UIWindow? = { windows in
+            let candidates = windows.filter { !$0.isHidden && $0.rootViewController != nil && $0.windowLevel == .normal }
+            return candidates.first(where: { $0.isKeyWindow }) ?? candidates.first
+        }
+        if #available(iOS 15.0, *) {
+            for scene in UIApplication.shared.connectedScenes {
+                if let winScene = scene as? UIWindowScene,
+                   let match = pick(winScene.windows) {
+                    return match
+                }
+            }
+        }
+        return pick(UIApplication.shared.windows)
+    }
+
     /// Checks saved Keychain key on launch and presents KeyPromptViewController if missing or invalid.
     public func bootstrap(
         in window: UIWindow,
         title: String = "KT AOV License",
         subtitle: String = "Enter your activation key to continue",
         getKeyURLRaw: String? = nil,
+        onAbort: (@MainActor () -> Void)? = nil,
         onAuthorized: @escaping (LicensePayload) -> Void
     ) {
         let devID = KeychainStore.getOrCreateDeviceID(service: serviceName)
         let resolvedGetKeyURL = Self.normalizeGetKeyURL(getKeyURLRaw, deviceID: devID)
         if let saved = KeychainStore.savedLicenseKey(service: serviceName) {
             verify(key: saved, deviceID: devID) { [weak window] result in
-                guard let window else { return }
-                switch result {
-                case .success(let payload):
-                    onAuthorized(payload)
-                case .failure(let error):
-                    if case .networkError = error {
-                        // Keep saved key on transient network error so user can retry without retyping
-                    } else {
-                        KeychainStore.clearLicenseKey(service: self.serviceName)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let activeWindow = window ?? Self.findActiveWindow() else {
+                            onAbort?()
+                            return
+                        }
+                        switch result {
+                        case .success(let payload):
+                            onAuthorized(payload)
+                        case .failure(let error):
+                            if case .networkError = error {
+                                // Keep saved key on transient network error so user can retry without retyping
+                            } else {
+                                KeychainStore.clearLicenseKey(service: self.serviceName)
+                            }
+                            self.presentPrompt(
+                                in: activeWindow,
+                                title: title,
+                                subtitle: subtitle,
+                                getKeyURL: resolvedGetKeyURL,
+                                prefillKey: saved,
+                                initialError: error.localizedDescription,
+                                onAbort: onAbort,
+                                onAuthorized: onAuthorized
+                            )
+                        }
                     }
-                    self.presentPrompt(
-                        in: window,
-                        title: title,
-                        subtitle: subtitle,
-                        getKeyURL: resolvedGetKeyURL,
-                        prefillKey: saved,
-                        initialError: error.localizedDescription,
-                        onAuthorized: onAuthorized
-                    )
                 }
             }
         } else {
@@ -248,6 +274,7 @@ public final class LicenseClient {
                 getKeyURL: resolvedGetKeyURL,
                 prefillKey: nil,
                 initialError: nil,
+                onAbort: onAbort,
                 onAuthorized: onAuthorized
             )
         }
@@ -260,39 +287,62 @@ public final class LicenseClient {
         getKeyURL: URL?,
         prefillKey: String?,
         initialError: String?,
+        retryCount: Int = 0,
+        onAbort: (@MainActor () -> Void)? = nil,
         onAuthorized: @escaping (LicensePayload) -> Void
     ) {
         DispatchQueue.main.async { [weak window] in
-            guard let window else { return }
-            guard var topVC = window.rootViewController else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    self.presentPrompt(
-                        in: window,
-                        title: title,
-                        subtitle: subtitle,
-                        getKeyURL: getKeyURL,
-                        prefillKey: prefillKey,
-                        initialError: initialError,
-                        onAuthorized: onAuthorized
-                    )
+            MainActor.assumeIsolated {
+                guard let activeWindow = window ?? Self.findActiveWindow() else {
+                    onAbort?()
+                    return
                 }
-                return
+                guard var topVC = activeWindow.rootViewController else {
+                    if retryCount >= 4 {
+                        onAbort?()
+                        return
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        self.presentPrompt(
+                            in: activeWindow,
+                            title: title,
+                            subtitle: subtitle,
+                            getKeyURL: getKeyURL,
+                            prefillKey: prefillKey,
+                            initialError: initialError,
+                            retryCount: retryCount + 1,
+                            onAbort: onAbort,
+                            onAuthorized: onAuthorized
+                        )
+                    }
+                    return
+                }
+                while let presented = topVC.presentedViewController {
+                    topVC = presented
+                }
+                if topVC is KeyPromptViewController ||
+                    topVC.presentedViewController != nil ||
+                    topVC.isBeingDismissed ||
+                    topVC.view.window == nil {
+                    onAbort?()
+                    return
+                }
+                let prompt = KeyPromptViewController(
+                    client: self,
+                    titleText: title,
+                    subtitleText: subtitle,
+                    getKeyURL: getKeyURL,
+                    prefillKey: prefillKey,
+                    initialError: initialError,
+                    onAuthorized: onAuthorized
+                )
+                prompt.modalPresentationStyle = .overFullScreen
+                prompt.modalTransitionStyle = .crossDissolve
+                topVC.present(prompt, animated: true)
+                if prompt.presentingViewController == nil {
+                    onAbort?()
+                }
             }
-            while let presented = topVC.presentedViewController {
-                topVC = presented
-            }
-            let prompt = KeyPromptViewController(
-                client: self,
-                titleText: title,
-                subtitleText: subtitle,
-                getKeyURL: getKeyURL,
-                prefillKey: prefillKey,
-                initialError: initialError,
-                onAuthorized: onAuthorized
-            )
-            prompt.modalPresentationStyle = .overFullScreen
-            prompt.modalTransitionStyle = .crossDissolve
-            topVC.present(prompt, animated: true)
         }
     }
     #endif

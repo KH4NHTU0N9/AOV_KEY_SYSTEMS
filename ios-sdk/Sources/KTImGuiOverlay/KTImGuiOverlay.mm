@@ -17,6 +17,8 @@ static NSString *const kPrefPillsX = @"ktaov.pills.x";
 static NSString *const kPrefPillsY = @"ktaov.pills.y";
 static NSString *const kPrefStreamProof = @"ktaov.streamproof";
 static NSString *const kPrefShowPills = @"ktaov.show_pills";
+static NSString *const kPrefShowPillAim = @"ktaov.pill.show_aim";
+static NSString *const kPrefShowPillSell = @"ktaov.pill.show_sell";
 static NSString *const kPrefAlpha = @"ktaov.panel_alpha";
 
 @interface KTHideCaptureWrapper : UIView
@@ -153,12 +155,14 @@ static NSString *const kPrefAlpha = @"ktaov.panel_alpha";
     id<MTLCommandQueue> _commandQueue;
     ImGuiContext *_imguiCtx;
     int _selectedTab;
-    BOOL _safeSkinMode;
-    BOOL _pillQuickAim;
-    BOOL _pillQuickSell;
+    BOOL _showPillAim;
+    BOOL _showPillSell;
     BOOL _inBackground;
     double _lastFrameTime;
     double _copiedFeedbackUntil;
+    float _lastSavedPillsX;
+    float _lastSavedPillsY;
+    BOOL _hasSavedPillsPos;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -200,10 +204,19 @@ static NSString *const kPrefAlpha = @"ktaov.panel_alpha";
         _panelAlpha = [ud objectForKey:kPrefAlpha] ? [ud floatForKey:kPrefAlpha] : 0.92f;
         _showQuickPills = [ud boolForKey:kPrefShowPills];
         _streamProofEnabled = [ud boolForKey:kPrefStreamProof];
-        _safeSkinMode = YES;
+        _showPillAim = [ud objectForKey:kPrefShowPillAim] ? [ud boolForKey:kPrefShowPillAim] : YES;
+        _showPillSell = [ud objectForKey:kPrefShowPillSell] ? [ud boolForKey:kPrefShowPillSell] : YES;
         _activePanelRect = CGRectZero;
         _activePillsRect = CGRectZero;
         _lastFrameTime = CACurrentMediaTime();
+        _hasSavedPillsPos = ([ud objectForKey:kPrefPillsX] != nil && [ud objectForKey:kPrefPillsY] != nil);
+        if (_hasSavedPillsPos) {
+            _lastSavedPillsX = [ud floatForKey:kPrefPillsX];
+            _lastSavedPillsY = [ud floatForKey:kPrefPillsY];
+        } else {
+            _lastSavedPillsX = 0.0f;
+            _lastSavedPillsY = 0.0f;
+        }
     }
     return self;
 }
@@ -573,21 +586,40 @@ static void KTDrawBadge(const char *text, ImVec4 bg, ImVec4 fg) {
                     } else if (_selectedTab == 2) {
                         ImGuiChildFlags cardFlags = ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY;
                         ImGui::BeginChild("##CardSkin", ImVec2(0.0f, 0.0f), cardFlags);
-                        bool safeMode = _safeSkinMode;
-                        if (KTDrawToggleSwitch("safeSkin", "Chế độ an toàn (Catalog sạch)", "Nguồn: KH4NHTU0N9/aov/main/data.json", &safeMode)) {
-                            _safeSkinMode = safeMode;
+                        ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.00f, 1.0f), "Mod Skin & Catalog");
+                        ImGui::Spacing();
+                        ImGui::TextWrapped("Catalog sạch (KH4NHTU0N9/aov/main/data.json)");
+                        Class tdCls = NSClassFromString(@"TDMenuController");
+                        SEL sharedSel = NSSelectorFromString(@"shared");
+                        SEL refreshSel = NSSelectorFromString(@"refreshRemoteCatalog");
+                        id sharedMenu = nil;
+                        if (tdCls && [tdCls respondsToSelector:sharedSel]) {
+                            id (*sharedFn)(id, SEL) = (id (*)(id, SEL))[tdCls methodForSelector:sharedSel];
+                            if (sharedFn) sharedMenu = sharedFn(tdCls, sharedSel);
+                        }
+                        bool canRefreshCatalog = (sharedMenu != nil && [sharedMenu respondsToSelector:refreshSel]);
+                        ImGui::BeginDisabled(!canRefreshCatalog);
+                        if (ImGui::Button("Làm mới Catalog", ImVec2(-1.0f, 30.0f)) && canRefreshCatalog) {
+                            void (*refreshFn)(id, SEL) = (void (*)(id, SEL))[sharedMenu methodForSelector:refreshSel];
+                            if (refreshFn) refreshFn(sharedMenu, refreshSel);
+                        }
+                        ImGui::EndDisabled();
+                        if (!canRefreshCatalog) {
+                            ImGui::TextDisabled("Khả dụng khi menu KTAOV đã tải.");
                         }
                         ImGui::EndChild();
 
                         ImGui::Spacing();
                         ImGui::BeginChild("##CardPills", ImVec2(0.0f, 0.0f), cardFlags);
-                        bool qAim = _pillQuickAim;
-                        if (KTDrawToggleSwitch("qAim", "Quick Pill: Aim", "Hiển thị công tắc nhanh Aim", &qAim)) {
-                            _pillQuickAim = qAim;
+                        bool showAim = _showPillAim;
+                        if (KTDrawToggleSwitch("qAim", "Quick Pill: Aim", "Hiển thị công tắc nhanh Aim", &showAim)) {
+                            _showPillAim = showAim;
+                            [[NSUserDefaults standardUserDefaults] setBool:showAim forKey:kPrefShowPillAim];
                         }
-                        bool qSell = _pillQuickSell;
-                        if (KTDrawToggleSwitch("qSell", "Quick Pill: Auto Bán Đồ", "Hiển thị công tắc nhanh Bán Đồ", &qSell)) {
-                            _pillQuickSell = qSell;
+                        bool showSell = _showPillSell;
+                        if (KTDrawToggleSwitch("qSell", "Quick Pill: Auto Bán Đồ", "Hiển thị công tắc nhanh Bán Đồ", &showSell)) {
+                            _showPillSell = showSell;
+                            [[NSUserDefaults standardUserDefaults] setBool:showSell forKey:kPrefShowPillSell];
                         }
                         ImGui::EndChild();
 
@@ -762,10 +794,10 @@ static void KTDrawBadge(const char *text, ImVec4 bg, ImVec4 fg) {
         }
     }
 
-    if (_showQuickPills) {
+    if (_showQuickPills && (_showPillAim || _showPillSell)) {
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-        float px = [ud objectForKey:kPrefPillsX] ? [ud floatForKey:kPrefPillsX] : (float)(safe.left + 16.0);
-        float py = [ud objectForKey:kPrefPillsY] ? [ud floatForKey:kPrefPillsY] : (float)(bounds.height - safe.bottom - 72.0);
+        float px = _hasSavedPillsPos ? _lastSavedPillsX : (float)(safe.left + 16.0);
+        float py = _hasSavedPillsPos ? _lastSavedPillsY : (float)(bounds.height - safe.bottom - 72.0);
         ImGui::SetNextWindowPos(ImVec2(px, py), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowBgAlpha(0.88f);
         ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar;
@@ -773,22 +805,57 @@ static void KTDrawBadge(const char *text, ImVec4 bg, ImVec4 fg) {
             ImVec2 pPos = ImGui::GetWindowPos();
             ImVec2 pSize = ImGui::GetWindowSize();
             _activePillsRect = CGRectMake(pPos.x, pPos.y, pSize.x, pSize.y);
-            [ud setFloat:pPos.x forKey:kPrefPillsX];
-            [ud setFloat:pPos.y forKey:kPrefPillsY];
+            if (!_hasSavedPillsPos ||
+                fabsf(pPos.x - _lastSavedPillsX) >= 0.5f ||
+                fabsf(pPos.y - _lastSavedPillsY) >= 0.5f) {
+                _lastSavedPillsX = pPos.x;
+                _lastSavedPillsY = pPos.y;
+                _hasSavedPillsPos = YES;
+                [ud setFloat:pPos.x forKey:kPrefPillsX];
+                [ud setFloat:pPos.y forKey:kPrefPillsY];
+            }
 
-            ImGui::PushStyleColor(ImGuiCol_Button, _pillQuickAim ? ImVec4(0.14f, 0.62f, 0.88f, 0.95f) : ImVec4(0.14f, 0.17f, 0.30f, 0.90f));
-            if (ImGui::Button(_pillQuickAim ? "Aim: ON" : "Aim: OFF")) {
-                _pillQuickAim = !_pillQuickAim;
+            BOOL hasStyler = (NSClassFromString(@"TDMenuController") != nil || NSClassFromString(@"KeyAuthGate") != nil);
+            if (_showPillAim) {
+                bool aimOn = [ud boolForKey:@"AimSkill"];
+                ImGui::PushStyleColor(ImGuiCol_Button, aimOn ? ImVec4(0.14f, 0.62f, 0.88f, 0.95f) : ImVec4(0.14f, 0.17f, 0.30f, 0.90f));
+                if (ImGui::Button(aimOn ? "Aim: ON" : "Aim: OFF")) {
+                    if (hasStyler) {
+                        [[NSNotificationCenter defaultCenter] postNotificationName:@"KTAOVToggleAimRequest" object:nil];
+                    } else {
+                        BOOL nextAim = !aimOn;
+                        [ud setBool:nextAim forKey:@"AimSkill"];
+                        [ud synchronize];
+                        [[NSNotificationCenter defaultCenter] postNotificationName:@"TDFeatureStateDidChange" object:nil];
+                    }
+                }
+                ImGui::PopStyleColor();
             }
-            ImGui::PopStyleColor();
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Button, _pillQuickSell ? ImVec4(0.14f, 0.62f, 0.88f, 0.95f) : ImVec4(0.14f, 0.17f, 0.30f, 0.90f));
-            if (ImGui::Button(_pillQuickSell ? "Bán Đồ: ON" : "Bán Đồ: OFF")) {
-                _pillQuickSell = !_pillQuickSell;
+            if (_showPillSell) {
+                if (_showPillAim) ImGui::SameLine();
+                bool sellOn = ([ud objectForKey:@"doiitem"] != nil)
+                    ? [ud boolForKey:@"doiitem"]
+                    : [ud boolForKey:@"TDAutoEquipment"];
+                ImGui::PushStyleColor(ImGuiCol_Button, sellOn ? ImVec4(0.14f, 0.62f, 0.88f, 0.95f) : ImVec4(0.14f, 0.17f, 0.30f, 0.90f));
+                if (ImGui::Button(sellOn ? "Bán Đồ: ON" : "Bán Đồ: OFF")) {
+                    if (hasStyler) {
+                        [[NSNotificationCenter defaultCenter] postNotificationName:@"KTAOVToggleAutoSellRequest" object:nil];
+                    } else {
+                        BOOL nextSell = !sellOn;
+                        [ud setBool:nextSell forKey:@"TDAutoEquipment"];
+                        [ud setBool:nextSell forKey:@"doiitem"];
+                        [ud setBool:nextSell forKey:@"muaitem"];
+                        [ud setDouble:(nextSell ? 1.0 : 0.0) forKey:@"checktime"];
+                        [ud synchronize];
+                        [[NSNotificationCenter defaultCenter] postNotificationName:@"TDFeatureStateDidChange" object:nil];
+                    }
+                }
+                ImGui::PopStyleColor();
             }
-            ImGui::PopStyleColor();
         }
         ImGui::End();
+    } else {
+        _activePillsRect = CGRectZero;
     }
 
     ImGui::Render();

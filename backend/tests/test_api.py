@@ -2,6 +2,7 @@
 import os
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 import pytest
@@ -20,8 +21,14 @@ import db  # noqa: E402
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("KEY_AUTH_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("KEY_AUTH_ADMIN_TOKEN", "test-secret-token")
-    with TestClient(app_module.app) as c:
-        yield c
+    app_module._RATE_BUCKETS.clear()
+    app_module._RATE_LAST_PRUNE = 0.0
+    try:
+        with TestClient(app_module.app) as c:
+            yield c
+    finally:
+        app_module._RATE_BUCKETS.clear()
+        app_module._RATE_LAST_PRUNE = 0.0
 
 
 def test_full_license_lifecycle(client: TestClient):
@@ -146,3 +153,116 @@ def test_initial_device_id_and_admin_xss_escaping(client: TestClient):
     assert "function escHtml" in admin_html
     assert "data-act=" in admin_html
     assert "onclick=\"copyText" not in admin_html
+
+
+def test_health_endpoint(client: TestClient):
+    res = client.get("/health")
+    assert res.status_code == 200
+    assert res.json() == {"status": "ok"}
+
+
+def test_proxy_headers_and_per_client_rate_limiting(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
+    admin_headers = {"X-Admin-Token": "test-secret-token"}
+    res = client.post(
+        "/api/admin/keys",
+        headers=admin_headers,
+        json={"count": 1, "duration_hours": 24, "max_devices": 1},
+    )
+    assert res.status_code == 200
+    key = res.json()["created"][0]["license_key"]
+
+    # 60 verify requests from 203.0.113.10 succeed; 61st is rate-limited (429)
+    for idx in range(60):
+        v = client.post(
+            "/api/v1/verify",
+            headers={"CF-Connecting-IP": "203.0.113.10"},
+            json={"key": key, "device_id": "DEV-PROXY-01", "nonce": f"nonce-{idx:03d}"},
+        )
+        assert v.status_code == 200
+
+    blocked = client.post(
+        "/api/v1/verify",
+        headers={"CF-Connecting-IP": "203.0.113.10"},
+        json={"key": key, "device_id": "DEV-PROXY-01", "nonce": "nonce-061"},
+    )
+    assert blocked.status_code == 429
+
+    # Another client IP is unaffected
+    other = client.post(
+        "/api/v1/verify",
+        headers={"CF-Connecting-IP": "203.0.113.11"},
+        json={"key": key, "device_id": "DEV-PROXY-01", "nonce": "nonce-other"},
+    )
+    assert other.status_code == 200
+
+    # CF-Connecting-IP takes precedence over X-Forwarded-For
+    precedence = client.post(
+        "/api/v1/verify",
+        headers={"CF-Connecting-IP": "203.0.113.20", "X-Forwarded-For": "198.51.100.7, 10.0.0.1"},
+        json={"key": key, "device_id": "DEV-PROXY-01", "nonce": "nonce-prec"},
+    )
+    assert precedence.status_code == 200
+
+    # Fallback to first comma-separated X-Forwarded-For IP
+    xff = client.post(
+        "/api/v1/verify",
+        headers={"X-Forwarded-For": "198.51.100.7, 10.0.0.1"},
+        json={"key": key, "device_id": "DEV-PROXY-01", "nonce": "nonce-xff"},
+    )
+    assert xff.status_code == 200
+
+    logs = client.get("/api/admin/logs?limit=10", headers=admin_headers).json()["logs"]
+    logged_ips = [entry["client_ip"] for entry in logs]
+    assert logged_ips[0] == "198.51.100.7"
+    assert logged_ips[1] == "203.0.113.20"
+    assert logged_ips[2] == "203.0.113.11"
+
+
+def test_proxy_headers_ignored_when_untrusted(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TRUST_PROXY_HEADERS", "false")
+    admin_headers = {"X-Admin-Token": "test-secret-token"}
+    res = client.post(
+        "/api/admin/keys",
+        headers=admin_headers,
+        json={"count": 1, "duration_hours": 24, "max_devices": 1},
+    )
+    assert res.status_code == 200
+    key = res.json()["created"][0]["license_key"]
+
+    # Spoofed CF-Connecting-IP / X-Forwarded-For headers must collapse onto request.client.host ("testclient")
+    for idx in range(60):
+        v = client.post(
+            "/api/v1/verify",
+            headers={"CF-Connecting-IP": f"198.51.100.{idx + 1}", "X-Forwarded-For": f"192.0.2.{idx + 1}"},
+            json={"key": key, "device_id": "DEV-SPOOF-01", "nonce": f"nonce-s-{idx:03d}"},
+        )
+        assert v.status_code == 200
+
+    blocked = client.post(
+        "/api/v1/verify",
+        headers={"CF-Connecting-IP": "203.0.113.99", "X-Forwarded-For": "203.0.113.99"},
+        json={"key": key, "device_id": "DEV-SPOOF-01", "nonce": "nonce-s-061"},
+    )
+    assert blocked.status_code == 429
+
+    logs = client.get("/api/admin/logs?limit=5", headers=admin_headers).json()["logs"]
+    assert all(entry["client_ip"] == "testclient" for entry in logs)
+
+
+def test_rate_bucket_pruning(client: TestClient):
+    app_module._RATE_BUCKETS["verify:192.0.2.99"] = deque([time.monotonic() - 120.0])
+    app_module._RATE_LAST_PRUNE = time.monotonic() - 600.0
+
+    app_module._enforce_rate_limit("verify", "192.0.2.100", limit=60, window_sec=60)
+
+    assert "verify:192.0.2.99" not in app_module._RATE_BUCKETS
+    assert "verify:192.0.2.100" in app_module._RATE_BUCKETS
+
+
+def test_admin_logs_limit_bounds(client: TestClient):
+    headers = {"X-Admin-Token": "test-secret-token"}
+    assert client.get("/api/admin/logs?limit=0", headers=headers).status_code == 422
+    assert client.get("/api/admin/logs?limit=501", headers=headers).status_code == 422
+    assert client.get("/api/admin/logs?limit=1", headers=headers).status_code == 200
+    assert client.get("/api/admin/logs?limit=500", headers=headers).status_code == 200

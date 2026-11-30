@@ -8,6 +8,8 @@ extension Notification.Name {
     static let ktaovEquipmentOrderDidChange = Notification.Name("KTAOVEquipmentOrderDidChange")
     static let ktaovMoveEquipRequest = Notification.Name("KTAOVMoveEquipRequest")
     static let ktaovToggleEquipRequest = Notification.Name("KTAOVToggleEquipRequest")
+    static let ktaovToggleAimRequest = Notification.Name("KTAOVToggleAimRequest")
+    static let ktaovToggleAutoSellRequest = Notification.Name("KTAOVToggleAutoSellRequest")
 }
 
 /// Applies Midnight Indigo + Cyan Dark Glass styling, drag-and-drop equipment reordering,
@@ -193,6 +195,75 @@ enum TDMenuThemeStyler {
         }
     }
 
+    static func toggleAim() {
+        if let vc = sharedTDMenuController() {
+            let toggleSel = NSSelectorFromString("toggleAim")
+            if vc.responds(to: toggleSel) {
+                _ = vc.perform(toggleSel)
+                return
+            }
+        }
+        let ud = UserDefaults.standard
+        let nextVal = !ud.bool(forKey: "AimSkill")
+        if let slide = ktaovSlide(),
+           let rawPtr = UnsafeRawPointer(bitPattern: slide + 0x243c0bc) {
+            typealias SetFeatureFn = @convention(c) (NSString, Double) -> Void
+            let fn = unsafeBitCast(rawPtr, to: SetFeatureFn.self)
+            fn("AimSkill", nextVal ? 1.0 : 0.0)
+        } else {
+            ud.set(nextVal, forKey: "AimSkill")
+            ud.synchronize()
+        }
+        NotificationCenter.default.post(name: Notification.Name("TDFeatureStateDidChange"), object: nil)
+        if let vc = sharedTDMenuController() {
+            let refreshSel = NSSelectorFromString("refreshState")
+            if vc.responds(to: refreshSel) {
+                _ = vc.perform(refreshSel)
+            }
+        }
+    }
+
+    static func toggleAutoSell() {
+        let ud = UserDefaults.standard
+        let cfg = ktaovConfigPointer()
+        let currentOn: Bool
+        if let cfg {
+            currentOn = cfg[0] != 0
+        } else {
+            currentOn = ud.bool(forKey: "TDAutoEquipment") || ud.bool(forKey: "doiitem")
+        }
+        let nextVal = !currentOn
+
+        if let slide = ktaovSlide(),
+           let rawPtr = UnsafeRawPointer(bitPattern: slide + 0x243c0bc) {
+            typealias SetFeatureFn = @convention(c) (NSString, Double) -> Void
+            let fn = unsafeBitCast(rawPtr, to: SetFeatureFn.self)
+            fn("TDAutoEquipment", nextVal ? 1.0 : 0.0)
+            ud.set(nextVal, forKey: "TDAutoEquipment")
+            ud.synchronize()
+        } else {
+            if let cfg {
+                let byteVal: UInt8 = nextVal ? 1 : 0
+                cfg[0] = byteVal
+                cfg[1] = byteVal
+                cfg[3] = byteVal
+            }
+            ud.set(nextVal, forKey: "TDAutoEquipment")
+            ud.set(nextVal, forKey: "doiitem")
+            ud.set(nextVal, forKey: "muaitem")
+            ud.set(nextVal ? 1.0 : 0.0, forKey: "checktime")
+            ud.synchronize()
+        }
+
+        NotificationCenter.default.post(name: Notification.Name("TDFeatureStateDidChange"), object: nil)
+        if let vc = sharedTDMenuController() {
+            let refreshSel = NSSelectorFromString("refreshState")
+            if vc.responds(to: refreshSel) {
+                _ = vc.perform(refreshSel)
+            }
+        }
+    }
+
     private static func installNotificationObservers() {
         guard !observersInstalled else { return }
         observersInstalled = true
@@ -232,6 +303,26 @@ enum TDMenuThemeStyler {
             guard let idx = note.userInfo?["index"] as? Int else { return }
             MainActor.assumeIsolated {
                 toggleEquipment(at: idx, rebuild: true)
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: .ktaovToggleAimRequest,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                toggleAim()
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: .ktaovToggleAutoSellRequest,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                toggleAutoSell()
             }
         }
     }

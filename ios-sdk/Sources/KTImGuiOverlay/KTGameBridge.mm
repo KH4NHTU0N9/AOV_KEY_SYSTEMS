@@ -123,17 +123,20 @@ void RefreshAntibanStatus() {
         uintptr_t va = base + v.rva;
         v.targetVA = va;
 
-        if (va >= textStart && va + 8 <= textStart + textSize) {
+        if (va >= textStart && va + 12 <= textStart + textSize) {
             const uint32_t *insns = reinterpret_cast<const uint32_t *>(va);
             uint32_t op0 = insns[0];
             uint32_t op1 = insns[1];
+            uint32_t op2 = insns[2];
 
             // RET (0xd65f03c0) or MOV W0/X0, #0 + RET (0x52800000 / 0xd2800000 + 0xd65f03c0)
             if (op0 == 0xd65f03c0 ||
                 ((op0 == 0x52800000 || op0 == 0xd2800000) && op1 == 0xd65f03c0)) {
                 v.state = AntibanState::Suppressed;
             } else if ((op0 & 0xfc000000) == 0x14000000 || // B immediate trampoline
-                       ((op0 & 0x9f00001f) == 0x90000011 && (insns[2] == 0xd61f0220))) { // ADRP X17; ADD X17; BR X17
+                       ((op0 & 0x9f00001f) == 0x90000011 &&
+                        (op1 & 0xff8003ff) == 0x91000231 &&
+                        op2 == 0xd61f0220)) { // ADRP X17; ADD X17, X17, #imm12; BR X17
                 v.state = AntibanState::Hooked;
             } else {
                 v.state = AntibanState::Monitored;

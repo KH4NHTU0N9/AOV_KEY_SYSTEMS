@@ -40,3 +40,8 @@ def get_admin_token() -> str:
     token_file.write_text(token, encoding="utf-8")
     os.chmod(token_file, 0o600)
     return token
+
+
+def trust_proxy_headers() -> bool:
+    """Return True when proxy headers (CF-Connecting-IP / X-Forwarded-For) should be trusted."""
+    return os.environ.get("TRUST_PROXY_HEADERS", "false").strip().lower() in {"1", "true", "yes", "on"}

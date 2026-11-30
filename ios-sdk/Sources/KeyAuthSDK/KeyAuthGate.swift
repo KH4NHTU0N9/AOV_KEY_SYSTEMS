@@ -11,9 +11,11 @@ public final class KeyAuthGate: NSObject {
     private static var hookInstalled = false
     private static var authStarted = false
     private static var isAuthorized = false
+    private static var isReverifying = false
     private static var watchdogTimer: Timer?
     private static var lastReverifyAt: TimeInterval = 0
     private static weak var authorizedMenuLoad: NSObject?
+    private static weak var pendingMenuLoad: NSObject?
     private static var activeClient: LicenseClient?
     private static var activePayload: LicensePayload?
     #if canImport(UIKit)
@@ -110,8 +112,25 @@ public final class KeyAuthGate: NSObject {
 
     @MainActor
     private static func presentAuthAndUnlock(menuLoadInstance: AnyObject?) {
-        guard !authStarted || menuLoadInstance != nil else { return }
+        if isAuthorized {
+            if let obj = menuLoadInstance as? NSObject, authorizedMenuLoad == nil {
+                authorizedMenuLoad = obj
+                TDMenuThemeStyler.installIfNeeded()
+                attachMenu(menuLoadObj: obj)
+                TDMenuThemeStyler.applyToSharedTDMenu()
+            }
+            return
+        }
+        if authStarted {
+            if let obj = menuLoadInstance as? NSObject, pendingMenuLoad == nil {
+                pendingMenuLoad = obj
+            }
+            return
+        }
         authStarted = true
+        if let obj = menuLoadInstance as? NSObject, pendingMenuLoad == nil {
+            pendingMenuLoad = obj
+        }
 
         let bundle = Bundle(for: KeyAuthGate.self)
         let info = bundle.infoDictionary ?? [:]
@@ -130,9 +149,10 @@ public final class KeyAuthGate: NSObject {
         let getKeyRaw = info["KeyAuthGetKeyURL"] as? String
 
         guard let window = findKeyWindow(), window.rootViewController != nil else {
+            let deferredMenuLoad = (menuLoadInstance as? NSObject) ?? pendingMenuLoad
             authStarted = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                presentAuthAndUnlock(menuLoadInstance: menuLoadInstance)
+                presentAuthAndUnlock(menuLoadInstance: deferredMenuLoad)
             }
             return
         }
@@ -143,20 +163,26 @@ public final class KeyAuthGate: NSObject {
             in: window,
             title: title,
             subtitle: subtitle,
-            getKeyURLRaw: getKeyRaw
+            getKeyURLRaw: getKeyRaw,
+            onAbort: {
+                guard !isAuthorized else { return }
+                authStarted = false
+                pendingMenuLoad = nil
+            }
         ) { payload in
             isAuthorized = true
             activePayload = payload
             lastReverifyAt = Date().timeIntervalSince1970
-            if let obj = menuLoadInstance as? NSObject {
+            let effectiveMenuLoad = (menuLoadInstance as? NSObject) ?? pendingMenuLoad
+            pendingMenuLoad = nil
+            TDMenuThemeStyler.installIfNeeded()
+            if let obj = effectiveMenuLoad {
                 authorizedMenuLoad = obj
-                TDMenuThemeStyler.installIfNeeded()
                 attachMenu(menuLoadObj: obj)
                 TDMenuThemeStyler.applyToSharedTDMenu()
-                presentStandaloneOverlay(in: window, payload: payload, serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
-            } else {
-                presentStandaloneOverlay(in: window, payload: payload, serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
             }
+            let activeWindow = findKeyWindow() ?? window
+            presentStandaloneOverlay(in: activeWindow, payload: payload, serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
             startOverlayWatchdog(serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
         }
     }
@@ -220,17 +246,20 @@ public final class KeyAuthGate: NSObject {
     private static func tickOverlayWatchdog(serverURL: URL, pubKey: String, getKeyRaw: String?) {
         guard isAuthorized, let payload = activePayload else { return }
         let now = Date().timeIntervalSince1970
-        if now >= payload.expires_at || (now - lastReverifyAt) >= 45.0 {
+        if !isReverifying, let client = activeClient,
+           (now >= payload.expires_at || (now - lastReverifyAt) >= 45.0) {
+            isReverifying = true
             lastReverifyAt = now
-            activeClient?.verify(key: payload.key, deviceID: payload.device_id) { res in
+            client.verify(key: payload.key, deviceID: payload.device_id) { res in
                 DispatchQueue.main.async {
+                    isReverifying = false
                     switch res {
                     case .success(let refreshed):
                         activePayload = refreshed
                     case .failure(let err):
                         if case .networkError = err {
                             // Keep alive briefly on transient offline drops unless expired
-                            if now >= payload.expires_at {
+                            if Date().timeIntervalSince1970 >= payload.expires_at {
                                 revokeAndPrompt(serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
                             }
                         } else {
@@ -301,6 +330,8 @@ public final class KeyAuthGate: NSObject {
     private static func revokeAndPrompt(serverURL: URL, pubKey: String, getKeyRaw: String?) {
         isAuthorized = false
         authStarted = false
+        isReverifying = false
+        pendingMenuLoad = nil
         activePayload = nil
         watchdogTimer?.invalidate()
         watchdogTimer = nil

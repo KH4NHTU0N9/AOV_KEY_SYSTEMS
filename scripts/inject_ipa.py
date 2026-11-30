@@ -1,4 +1,6 @@
 # scripts/inject_ipa.py
+from __future__ import annotations
+
 import argparse
 import os
 import plistlib
@@ -223,6 +225,11 @@ def configure_framework_plist(
             "MinimumOSVersion": "14.0",
         }
 
+    plist_data["CFBundleIdentifier"] = "com.ktaov.KeyAuthSDK"
+    plist_data.setdefault("CFBundleExecutable", "KeyAuthSDK")
+    plist_data.setdefault("CFBundleName", "KeyAuthSDK")
+    plist_data.setdefault("CFBundlePackageType", "FMWK")
+
     plist_data["KeyAuthServerURL"] = server_url.strip().rstrip("/")
     plist_data["KeyAuthPublicKey"] = public_key.strip()
     plist_data["KeyAuthTitle"] = title
@@ -377,8 +384,15 @@ def build_ipa(
         raw_target = bytearray(target_bin.read_bytes())
         if "@rpath" in dylib_install:
             rpaths = list_rpaths(raw_target)
-            if not rpaths and app_dir.joinpath(app_dir.stem).exists():
-                rpaths = list_rpaths(app_dir.joinpath(app_dir.stem).read_bytes())
+            if not rpaths:
+                exec_name = app_dir.stem
+                app_plist = app_dir / "Info.plist"
+                if app_plist.exists():
+                    pdata = plistlib.loads(app_plist.read_bytes())
+                    exec_name = str(pdata.get("CFBundleExecutable") or exec_name)
+                main_bin = app_dir / exec_name
+                if main_bin.exists():
+                    rpaths = list_rpaths(main_bin.read_bytes())
             if not rpaths:
                 dylib_install = "@executable_path/Frameworks/KeyAuthSDK.framework/KeyAuthSDK"
 
@@ -397,11 +411,42 @@ def build_ipa(
         )
 
         if sign and sys.platform == "darwin":
-            print("[4] Ad-hoc codesigning modified bundles...")
-            bundles = [dst_fw] + ([target_fw] if target_fw else []) + extra_signed_fws
-            for fw in bundles:
-                subprocess.check_call(["codesign", "-f", "-s", "-", str(fw)])
-                subprocess.check_call(["codesign", "-v", str(fw)])
+            print("[4] Ad-hoc codesigning nested bundles inside-out and outer .app...")
+            esign_marker = app_dir / "SignedByEsign"
+            if esign_marker.exists() or esign_marker.is_symlink():
+                esign_marker.unlink()
+
+            to_sign: list[Path] = []
+            seen: set[Path] = set()
+
+            def _add_sign_target(p: Path) -> None:
+                if p.exists() and p not in seen:
+                    seen.add(p)
+                    to_sign.append(p)
+
+            for fw in sorted(frameworks_dir.glob("*.framework")):
+                _add_sign_target(fw)
+            for dylib in sorted(frameworks_dir.glob("*.dylib")):
+                _add_sign_target(dylib)
+            for dylib in sorted(app_dir.glob("*.dylib")):
+                _add_sign_target(dylib)
+            plugins_dir = app_dir / "PlugIns"
+            if plugins_dir.exists():
+                for appex in sorted(plugins_dir.glob("*.appex")):
+                    appex_fw = appex / "Frameworks"
+                    if appex_fw.exists():
+                        for fw in sorted(appex_fw.glob("*.framework")):
+                            _add_sign_target(fw)
+                    _add_sign_target(appex)
+            for fw in [dst_fw] + ([target_fw] if target_fw else []) + extra_signed_fws:
+                _add_sign_target(fw)
+
+            for bundle in to_sign:
+                subprocess.check_call(["codesign", "-f", "-s", "-", str(bundle)])
+                subprocess.check_call(["codesign", "-v", "--strict", str(bundle)])
+
+            subprocess.check_call(["codesign", "-f", "-s", "-", str(app_dir)])
+            subprocess.check_call(["codesign", "-v", "--strict", "--deep", str(app_dir)])
         else:
             print("[4] Skipping codesign (re-sign via Sideloadly/ESign/AltStore before installing)")
 

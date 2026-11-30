@@ -1,0 +1,234 @@
+# scripts/test_scripts.py
+from __future__ import annotations
+
+import plistlib
+import shutil
+import struct
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import inject_ipa  # noqa: E402
+import patch_ktaov_fullslot  # noqa: E402
+import patch_unity_antiban  # noqa: E402
+
+
+def _make_macho64_with_rpaths(
+    text_filesize: int = 4096,
+    rpaths: list[str] | None = None,
+) -> bytearray:
+    """Create a synthetic 64-bit Mach-O binary with __TEXT (vmaddr=0, fileoff=0) and optional LC_RPATHs."""
+    rpaths = rpaths or []
+    rpath_cmds = bytearray()
+    for rp in rpaths:
+        raw = rp.encode("utf-8") + b"\x00"
+        cmdsize = (12 + len(raw) + 7) & ~7
+        rpath_cmds += struct.pack("<III", inject_ipa.LC_RPATH, cmdsize, 12)
+        rpath_cmds += raw + b"\x00" * (cmdsize - 12 - len(raw))
+
+    seg_cmdsize = 72 + 80
+    ncmds = 1 + len(rpaths)
+    sizeofcmds = seg_cmdsize + len(rpath_cmds)
+    first_sect_off = max(2048, (32 + sizeofcmds + 512 + 0xFFF) & ~0xFFF)
+    total_size = max(text_filesize, first_sect_off + 256)
+    buf = bytearray(total_size)
+
+    struct.pack_into("<8I", buf, 0, inject_ipa.MH_MAGIC_64, 0x0100000C, 0, 0x6, ncmds, sizeofcmds, 0, 0)
+    struct.pack_into("<II", buf, 32, inject_ipa.LC_SEGMENT_64, seg_cmdsize)
+    buf[40:46] = b"__TEXT"
+    struct.pack_into("<QQQQIIII", buf, 56, 0, total_size, 0, total_size, 5, 5, 1, 0)
+
+    buf[104:110] = b"__text"
+    buf[120:126] = b"__TEXT"
+    struct.pack_into("<QQIIII", buf, 136, first_sect_off, total_size - first_sect_off, first_sect_off, 2, 0, 0)
+
+    buf[32 + seg_cmdsize : 32 + seg_cmdsize + len(rpath_cmds)] = rpath_cmds
+    return buf
+
+
+def _make_synthetic_unity_macho() -> bytearray:
+    buf = _make_macho64_with_rpaths(text_filesize=0x06800000)
+    # [9] CChatNetUT::On_Chat_Complaint_NTF (intact)
+    struct.pack_into("<I", buf, 0x00F1997C, 0xA9BE4FF4)
+    # [10] CmdPkg::get_PrmPlayerCheat (intact getter)
+    struct.pack_into("<II", buf, 0x0041F6B4, 0xF9407000, 0xD65F03C0)
+    # [11] CSDT_CHEATCMD_DETAIL::get_stCheatPushMsgToFirebase (suppressed)
+    struct.pack_into("<II", buf, 0x008D3138, 0xD2800000, 0xD65F03C0)
+    # [12] LFrameSyncBattleLogic::SampleAndSendFrameSyncData (ADRP X17; ADD X17, X17, #0xb4; BR X17)
+    struct.pack_into("<III", buf, 0x04BF931C, 0x90047451, 0x9102D231, 0xD61F0220)
+    # [13] LFramework::get_SynchrReport (intact getter)
+    struct.pack_into("<II", buf, 0x04E05A3C, 0xF9403800, 0xD65F03C0)
+    # [14] EchoPing::ReportSvrStateToSvr (B imm26 trampoline)
+    struct.pack_into("<I", buf, 0x05CC2888, 0x15F6FA73)
+    # [15] LobbyMsgHandler::onTriggerSecurityDataReport (RET)
+    struct.pack_into("<I", buf, 0x0677E2A4, 0xD65F03C0)
+    # [16] LobbyMsgHandler::onGameLoginAntidataEvent (RET)
+    struct.pack_into("<I", buf, 0x0677E424, 0xD65F03C0)
+    # [17] ApolloEventReport::ReportEventPlayerInfo (unpatched prologue)
+    struct.pack_into("<I", buf, 0x05B78370, 0xD10383FF)
+    # [18] LFrameSynchr::UpdateFrameLater (ADRP X17; ADD X17, X17, #0x310; BR X17)
+    struct.pack_into("<III", buf, 0x04D9A59C, 0xF0046731, 0x910C4231, 0xD61F0220)
+    # [19] LFrameSyncBattleLogic::SendSyncData (RET)
+    struct.pack_into("<I", buf, 0x04BF95B8, 0xD65F03C0)
+    # [20] DualChannelHelper::CheckDeviceInBlackList (MOV W0, #0; RET)
+    struct.pack_into("<II", buf, 0x05B7DDD8, 0x52800000, 0xD65F03C0)
+    return buf
+
+
+def test_configure_framework_plist_normalizes_bundle_id(tmp_path: Path):
+    fw_dir = tmp_path / "KeyAuthSDK.framework"
+    fw_dir.mkdir()
+    (fw_dir / "Info.plist").write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIdentifier": "ios-sdk.KeyAuthSDK",
+                "CFBundleShortVersionString": "1.0",
+            }
+        )
+    )
+
+    inject_ipa.configure_framework_plist(
+        fw_dir,
+        server_url="https://auth.example.com/",
+        public_key="PUBKEY_B64",
+        title="KT AOV",
+        subtitle="Enter key",
+        get_key_url="https://get.example.com/",
+    )
+
+    plist_data = plistlib.loads((fw_dir / "Info.plist").read_bytes())
+    assert plist_data["CFBundleIdentifier"] == "com.ktaov.KeyAuthSDK"
+    assert plist_data["CFBundleExecutable"] == "KeyAuthSDK"
+    assert plist_data["CFBundleName"] == "KeyAuthSDK"
+    assert plist_data["CFBundlePackageType"] == "FMWK"
+    assert plist_data["KeyAuthServerURL"] == "https://auth.example.com"
+    assert plist_data["KeyAuthGetKeyURL"] == "https://get.example.com"
+
+
+def test_build_ipa_rpath_fallback_uses_cfbundle_executable(tmp_path: Path):
+    # .app directory name ("RenamedApp.app") differs from CFBundleExecutable ("kgvn")
+    stage_in = tmp_path / "stage_in"
+    app_root = stage_in / "Payload" / "RenamedApp.app"
+    unity_dir = app_root / "Frameworks" / "UnityFramework.framework"
+    unity_dir.mkdir(parents=True)
+
+    app_root.joinpath("Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleExecutable": "kgvn", "CFBundleIdentifier": "com.test.aov"})
+    )
+    main_bin = app_root / "kgvn"
+    main_bin.write_bytes(_make_macho64_with_rpaths(rpaths=["@executable_path/Frameworks"]))
+    main_bin.chmod(0o755)
+
+    unity_bin = unity_dir / "UnityFramework"
+    unity_bin.write_bytes(_make_macho64_with_rpaths(rpaths=[]))
+    unity_bin.chmod(0o755)
+
+    ipa_in = tmp_path / "in.ipa"
+    inject_ipa._write_zip_preserving_attrs(stage_in, ipa_in)
+
+    fw_in = tmp_path / "KeyAuthSDK.framework"
+    fw_in.mkdir()
+    (fw_in / "KeyAuthSDK").write_bytes(_make_macho64_with_rpaths())
+    (fw_in / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "ios-sdk.KeyAuthSDK"}))
+
+    ipa_out = tmp_path / "out.ipa"
+    inject_ipa.build_ipa(
+        ipa_path=ipa_in,
+        framework_path=fw_in,
+        server_url="https://auth.example.com/",
+        public_key="PUBKEY",
+        out_path=ipa_out,
+        target_mode="unity",
+        sign=False,
+    )
+
+    with zipfile.ZipFile(ipa_out, "r") as zf:
+        patched_unity = zf.read("Payload/RenamedApp.app/Frameworks/UnityFramework.framework/UnityFramework")
+        assert b"@rpath/KeyAuthSDK.framework/KeyAuthSDK" in patched_unity
+        assert b"@executable_path/Frameworks/KeyAuthSDK.framework/KeyAuthSDK" not in patched_unity
+        fw_info = plistlib.loads(zf.read("Payload/RenamedApp.app/Frameworks/KeyAuthSDK.framework/Info.plist"))
+        assert fw_info["CFBundleIdentifier"] == "com.ktaov.KeyAuthSDK"
+
+
+def test_patch_ktaov_fullslot_magic_check_and_idempotency(tmp_path: Path):
+    # FAT / invalid magic must fail cleanly
+    fat_buf = bytearray(0x2440000)
+    struct.pack_into("<I", fat_buf, 0, 0xCAFEBABE)
+    with pytest.raises(ValueError, match="Unsupported Mach-O magic"):
+        patch_ktaov_fullslot.patch_ktaov_bytes(fat_buf)
+
+    small_macho = bytearray(4096)
+    struct.pack_into("<I", small_macho, 0, 0xFEEDFACF)
+    with pytest.raises(ValueError, match="Unexpected KTAOV binary size"):
+        patch_ktaov_fullslot.patch_ktaov_bytes(small_macho)
+
+    valid = bytearray(0x2440000)
+    struct.pack_into("<I", valid, 0, 0xFEEDFACF)
+    for off, orig_insn, _, _ in patch_ktaov_fullslot.PATCH_SPEC:
+        struct.pack_into("<I", valid, off, orig_insn)
+
+    bin_path = tmp_path / "KTAOV"
+    bin_path.write_bytes(valid)
+    assert patch_ktaov_fullslot.patch_ktaov_file(bin_path) == 5
+    # Idempotent second run
+    assert patch_ktaov_fullslot.patch_ktaov_file(bin_path) == 0
+
+
+def test_patch_unity_antiban_patch_verify_and_idempotency(tmp_path: Path):
+    unity_bin = tmp_path / "UnityFramework"
+    unity_bin.write_bytes(_make_synthetic_unity_macho())
+
+    # Unpatched -> --verify must fail, --dry-run must succeed without modifying
+    assert patch_unity_antiban.main(["--verify", str(unity_bin)]) == 1
+    assert patch_unity_antiban.main(["--dry-run", str(unity_bin)]) == 0
+    assert struct.unpack_from("<I", unity_bin.read_bytes(), patch_unity_antiban.REPORT_EVENT_RVA)[0] == 0xD10383FF
+
+    # Patch in-place -> --verify passes -> second --in-place is idempotent
+    assert patch_unity_antiban.main(["--in-place", str(unity_bin)]) == 0
+    assert struct.unpack_from("<I", unity_bin.read_bytes(), patch_unity_antiban.REPORT_EVENT_RVA)[0] == 0xD65F03C0
+    assert patch_unity_antiban.main(["--verify", str(unity_bin)]) == 0
+    assert patch_unity_antiban.main(["--in-place", str(unity_bin)]) == 0
+
+    # --out copies/writes patched binary cleanly
+    out_bin = tmp_path / "UnityFramework.patched"
+    assert patch_unity_antiban.main(["--out", str(out_bin), str(unity_bin)]) == 0
+    assert patch_unity_antiban.main(["--verify", str(out_bin)]) == 0
+
+    # Unknown opcode at [17] or broken ADD X17 at [12] must abort non-zero
+    bad_target = bytearray(unity_bin.read_bytes())
+    struct.pack_into("<I", bad_target, patch_unity_antiban.REPORT_EVENT_RVA, 0xDEADBEEF)
+    bad_path = tmp_path / "UnityFramework.bad17"
+    bad_path.write_bytes(bad_target)
+    assert patch_unity_antiban.main(["--in-place", str(bad_path)]) == 1
+    assert struct.unpack_from("<I", bad_path.read_bytes(), patch_unity_antiban.REPORT_EVENT_RVA)[0] == 0xDEADBEEF
+
+    bad_trampoline = bytearray(unity_bin.read_bytes())
+    struct.pack_into("<I", bad_trampoline, 0x04BF931C + 4, 0xD503201F)  # NOP instead of ADD X17
+    bad_tramp_path = tmp_path / "UnityFramework.bad12"
+    bad_tramp_path.write_bytes(bad_trampoline)
+    assert patch_unity_antiban.main(["--verify", str(bad_tramp_path)]) == 1
+
+
+def test_inject_ipa_help_under_python_runtimes():
+    inject_script = SCRIPTS_DIR / "inject_ipa.py"
+    runtimes = [sys.executable]
+    sys_py3 = "/usr/bin/python3"
+    if Path(sys_py3).exists() and sys_py3 != sys.executable:
+        runtimes.append(sys_py3)
+
+    for py in runtimes:
+        res = subprocess.run(
+            [py, str(inject_script), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"{py} failed: {res.stderr}"
+        assert "--ipa" in res.stdout

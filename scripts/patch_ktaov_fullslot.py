@@ -2,6 +2,8 @@
 import struct
 from pathlib import Path
 
+MH_MAGIC_64 = 0xFEEDFACF
+
 PATCH_SPEC = [
     (0x243C05C, 0x34FFE128, 0xD503201F, "Keep TDAutoEquipment switch state independent of fullslot"),
     (0x243CC38, 0x3900081B, 0xD503201F, "Do not overwrite config->fullslot when toggling TDAutoEquipment"),
@@ -13,6 +15,13 @@ PATCH_SPEC = [
 
 def patch_ktaov_bytes(data: bytearray) -> int:
     """Decouple KTAOV's fullslot flag from TDAutoEquipment main switch (idempotent)."""
+    if len(data) < 4:
+        raise ValueError(f"Unexpected KTAOV binary size: {len(data)}")
+    magic = struct.unpack_from("<I", data, 0)[0]
+    if magic != MH_MAGIC_64:
+        raise ValueError(
+            f"Unsupported Mach-O magic: 0x{magic:08x} (expected MH_MAGIC_64 0x{MH_MAGIC_64:08x})"
+        )
     if len(data) < 0x2440000:
         raise ValueError(f"Unexpected KTAOV binary size: {len(data)}")
     applied = 0
