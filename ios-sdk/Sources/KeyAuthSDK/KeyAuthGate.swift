@@ -88,8 +88,13 @@ public final class KeyAuthGate: NSObject {
             return false
         }
 
+        DispatchQueue.main.async {
+            TDMenuThemeStyler.installIfNeeded()
+        }
+
         let block: @convention(block) (AnyObject) -> Void = { menuLoadInstance in
             DispatchQueue.main.async {
+                TDMenuThemeStyler.installIfNeeded()
                 presentAuthAndUnlock(menuLoadInstance: menuLoadInstance)
             }
         }
@@ -145,7 +150,10 @@ public final class KeyAuthGate: NSObject {
             lastReverifyAt = Date().timeIntervalSince1970
             if let obj = menuLoadInstance as? NSObject {
                 authorizedMenuLoad = obj
+                TDMenuThemeStyler.installIfNeeded()
                 attachMenu(menuLoadObj: obj)
+                TDMenuThemeStyler.applyToSharedTDMenu()
+                presentStandaloneOverlay(in: window, payload: payload, serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
             } else {
                 presentStandaloneOverlay(in: window, payload: payload, serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
             }
@@ -265,24 +273,26 @@ public final class KeyAuthGate: NSObject {
                         bubble.isHidden = false
                         bubble.alpha = 1.0
                     }
-                    return
+                } else {
+                    attachMenu(menuLoadObj: menuLoadObj)
                 }
+            } else {
+                attachMenu(menuLoadObj: menuLoadObj)
             }
-            attachMenu(menuLoadObj: menuLoadObj)
-        } else {
-            // Re-attach standalone KTImGuiOverlay only if hidden/detached
-            if let overlayCls: AnyClass = NSClassFromString("KTImGuiOverlay") {
-                let visSel = NSSelectorFromString("isVisible")
-                var visible = false
-                if (overlayCls as AnyObject).responds(to: visSel),
-                   let imp = class_getMethodImplementation(object_getClass(overlayCls), visSel) {
-                    typealias BoolFn = @convention(c) (AnyObject, Selector) -> Bool
-                    let fn = unsafeBitCast(imp, to: BoolFn.self)
-                    visible = fn(overlayCls as AnyObject, visSel)
-                }
-                if !visible {
-                    presentStandaloneOverlay(in: activeWindow, payload: payload, serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
-                }
+        }
+
+        // Always keep KTImGuiOverlay visible alongside KTAOV or in standalone mode
+        if let overlayCls: AnyClass = NSClassFromString("KTImGuiOverlay") {
+            let visSel = NSSelectorFromString("isVisible")
+            var visible = false
+            if (overlayCls as AnyObject).responds(to: visSel),
+               let imp = class_getMethodImplementation(object_getClass(overlayCls), visSel) {
+                typealias BoolFn = @convention(c) (AnyObject, Selector) -> Bool
+                let fn = unsafeBitCast(imp, to: BoolFn.self)
+                visible = fn(overlayCls as AnyObject, visSel)
+            }
+            if !visible {
+                presentStandaloneOverlay(in: activeWindow, payload: payload, serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
             }
         }
     }
