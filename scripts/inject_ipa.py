@@ -280,6 +280,8 @@ def configure_app_plist(
 def resolve_injection_target(app_dir: Path, target_mode: str) -> tuple[Path, Path | None, str]:
     """Resolve binary path, enclosing framework path (if any), and dylib install path for injection."""
     frameworks_dir = app_dir / "Frameworks"
+    ktaov_fw = frameworks_dir / "KTAOV.framework"
+    ktaov_bin = ktaov_fw / "KTAOV"
     unity_fw = frameworks_dir / "UnityFramework.framework"
     unity_bin = unity_fw / "UnityFramework"
     aws_fw = frameworks_dir / "AWSCognito.framework"
@@ -291,6 +293,11 @@ def resolve_injection_target(app_dir: Path, target_mode: str) -> tuple[Path, Pat
         pdata = plistlib.loads(app_plist.read_bytes())
         exec_name = str(pdata.get("CFBundleExecutable") or exec_name)
     main_bin = app_dir / exec_name
+
+    if target_mode == "ktaov":
+        if not ktaov_bin.exists():
+            raise RuntimeError(f"Expected KTAOV binary at {ktaov_bin}")
+        return ktaov_bin, ktaov_fw, "@rpath/KeyAuthSDK.framework/KeyAuthSDK"
 
     if target_mode == "awscognito":
         if not aws_bin.exists():
@@ -307,14 +314,16 @@ def resolve_injection_target(app_dir: Path, target_mode: str) -> tuple[Path, Pat
             raise RuntimeError(f"Expected main executable at {main_bin}")
         return main_bin, None, "@executable_path/Frameworks/KeyAuthSDK.framework/KeyAuthSDK"
 
-    # auto: prefer UnityFramework on clean IPAs, fallback to main binary
+    # auto: prefer KTAOV when present so UnityFramework binary & CRC stay 100% untouched
+    if ktaov_bin.exists():
+        return ktaov_bin, ktaov_fw, "@rpath/KeyAuthSDK.framework/KeyAuthSDK"
     if unity_bin.exists():
         return unity_bin, unity_fw, "@rpath/KeyAuthSDK.framework/KeyAuthSDK"
     if main_bin.exists():
         return main_bin, None, "@executable_path/Frameworks/KeyAuthSDK.framework/KeyAuthSDK"
     if aws_bin.exists():
         return aws_bin, aws_fw, "@rpath/KeyAuthSDK.framework/KeyAuthSDK"
-    raise RuntimeError("No supported target binary (UnityFramework, main executable, or AWSCognito) found in .app")
+    raise RuntimeError("No supported target binary (KTAOV, UnityFramework, main executable, or AWSCognito) found in .app")
 
 
 def build_ipa(
@@ -462,7 +471,7 @@ def main() -> None:
     parser.add_argument("--server-url", required=True, help="Your KeyAuth FastAPI server URL")
     parser.add_argument("--public-key", required=True, help="Ed25519 base64 public key from cli.py pubkey")
     parser.add_argument("--get-key-url", default="", help="Optional AOV_KEY_GET portal URL for the Get Key button")
-    parser.add_argument("--target", choices=["auto", "unity", "main", "awscognito"], default="auto", help="Injection target binary")
+    parser.add_argument("--target", choices=["auto", "ktaov", "unity", "main", "awscognito"], default="auto", help="Injection target binary")
     parser.add_argument("--menu-name", default="KT AOV", help="Menu header name (legacy AWSCognito <= 15 ASCII chars)")
     parser.add_argument("--github-url", default="https://github.com/KH4NHTU0N9", help="Single social link URL")
     parser.add_argument("--bundle-id", default="com.ktaov.aovx", help="App CFBundleIdentifier")

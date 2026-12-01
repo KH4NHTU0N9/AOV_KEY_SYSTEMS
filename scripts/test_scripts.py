@@ -157,6 +157,56 @@ def test_build_ipa_rpath_fallback_uses_cfbundle_executable(tmp_path: Path):
         assert fw_info["CFBundleIdentifier"] == "com.ktaov.KeyAuthSDK"
 
 
+def test_auto_target_prefers_ktaov_leaving_unity_untouched(tmp_path: Path):
+    stage_in = tmp_path / "stage_in"
+    app_root = stage_in / "Payload" / "kgvn.app"
+    unity_dir = app_root / "Frameworks" / "UnityFramework.framework"
+    ktaov_dir = app_root / "Frameworks" / "KTAOV.framework"
+    unity_dir.mkdir(parents=True)
+    ktaov_dir.mkdir(parents=True)
+
+    app_root.joinpath("Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleExecutable": "kgvn", "CFBundleIdentifier": "com.ktaov.aovx"})
+    )
+    main_bin = app_root / "kgvn"
+    main_bin.write_bytes(_make_macho64_with_rpaths(rpaths=["@executable_path/Frameworks"]))
+    main_bin.chmod(0o755)
+
+    unity_raw = bytes(_make_macho64_with_rpaths(rpaths=["@executable_path/Frameworks"]))
+    unity_bin = unity_dir / "UnityFramework"
+    unity_bin.write_bytes(unity_raw)
+    unity_bin.chmod(0o755)
+
+    ktaov_bin = ktaov_dir / "KTAOV"
+    ktaov_bin.write_bytes(_make_macho64_with_rpaths(rpaths=["@executable_path/Frameworks"]))
+    ktaov_bin.chmod(0o755)
+
+    ipa_in = tmp_path / "in_ktaov.ipa"
+    inject_ipa._write_zip_preserving_attrs(stage_in, ipa_in)
+
+    fw_in = tmp_path / "KeyAuthSDK.framework"
+    fw_in.mkdir()
+    (fw_in / "KeyAuthSDK").write_bytes(_make_macho64_with_rpaths())
+    (fw_in / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.ktaov.KeyAuthSDK"}))
+
+    ipa_out = tmp_path / "out_ktaov.ipa"
+    inject_ipa.build_ipa(
+        ipa_path=ipa_in,
+        framework_path=fw_in,
+        server_url="https://auth.example.com/",
+        public_key="PUBKEY",
+        out_path=ipa_out,
+        target_mode="auto",
+        sign=False,
+    )
+
+    with zipfile.ZipFile(ipa_out, "r") as zf:
+        out_unity = zf.read("Payload/kgvn.app/Frameworks/UnityFramework.framework/UnityFramework")
+        out_ktaov = zf.read("Payload/kgvn.app/Frameworks/KTAOV.framework/KTAOV")
+        assert out_unity == unity_raw
+        assert b"@rpath/KeyAuthSDK.framework/KeyAuthSDK" in out_ktaov
+
+
 def test_patch_ktaov_fullslot_magic_check_and_idempotency(tmp_path: Path):
     # FAT / invalid magic must fail cleanly
     fat_buf = bytearray(0x2440000)
