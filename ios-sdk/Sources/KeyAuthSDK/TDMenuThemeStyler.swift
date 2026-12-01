@@ -12,8 +12,8 @@ extension Notification.Name {
     static let ktaovToggleAutoSellRequest = Notification.Name("KTAOVToggleAutoSellRequest")
 }
 
-/// Applies Midnight Indigo + Cyan Dark Glass styling, drag-and-drop equipment reordering,
-/// and the "Chỉ đổi khi full đồ" checkbox option to KTAOV.framework's TDMenuController at runtime.
+/// Applies Midnight Glass + Cyan/Indigo UI/UX styling, drag-and-drop equipment reordering,
+/// top-positioned equipment usage hints, and the "Chỉ đổi khi full đồ" option to TDMenuController.
 @MainActor
 enum TDMenuThemeStyler {
     private static var swizzled = false
@@ -26,19 +26,28 @@ enum TDMenuThemeStyler {
 
     static let fullSlotKey = "fullslot"
     static let fullSlotTileID = "ktaov-fullslot-option"
+    static let equipHintBannerID = "ktaov-equip-hint-banner"
     static let fix3yKey = "fix3y"
     static let antiHistoryTileID = "ktaov-antihistory-option"
     static let dragHandleID = "ktaov-drag-handle"
     static let equipTileID = "equipment-tile"
 
-    private static let panelBg = UIColor(red: 0.043, green: 0.063, blue: 0.129, alpha: 0.97)
-    private static let sidebarBg = UIColor(red: 0.027, green: 0.043, blue: 0.094, alpha: 0.98)
-    private static let cardBg = UIColor(red: 0.075, green: 0.106, blue: 0.208, alpha: 0.96)
+    private static let tdRowClass: AnyClass? = objc_getClass("TDRow") as? AnyClass
+    private static let tdSliderClass: AnyClass? = objc_getClass("TDSlider") as? AnyClass
+
+    private static let panelBg = UIColor(red: 0.039, green: 0.055, blue: 0.118, alpha: 0.96)
+    private static let sidebarBg = UIColor(red: 0.024, green: 0.035, blue: 0.082, alpha: 0.98)
+    private static let cardBg = UIColor(red: 0.071, green: 0.102, blue: 0.196, alpha: 0.96)
+    private static let cardElevatedBg = UIColor(red: 0.098, green: 0.141, blue: 0.267, alpha: 0.98)
     private static let cyanAccent = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 1.0)
+    private static let emeraldAccent = UIColor(red: 0.165, green: 0.855, blue: 0.620, alpha: 1.0)
     private static let indigoAccent = UIColor(red: 0.388, green: 0.400, blue: 0.945, alpha: 1.0)
-    private static let borderStroke = UIColor(red: 0.165, green: 0.235, blue: 0.431, alpha: 1.0)
-    private static let ruleStroke = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.32)
+    private static let borderStroke = UIColor(red: 0.169, green: 0.239, blue: 0.427, alpha: 1.0)
+    private static let ruleStroke = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.26)
+    private static let primaryText = UIColor(red: 0.941, green: 0.969, blue: 1.000, alpha: 1.0)
+    private static let secondaryText = UIColor(red: 0.608, green: 0.690, blue: 0.824, alpha: 1.0)
     private static let topGlowID = "ktaov-top-glow"
+    private static let topGlowGradName = "ktaov-top-glow-grad"
 
     static func installIfNeeded() {
         ensureFullSlotDefault(applyToNative: false)
@@ -523,6 +532,11 @@ enum TDMenuThemeStyler {
         if let row = findView(in: panel, accessibilityIdentifier: antiHistoryTileID) as? KTOptionRow {
             row.syncState(isFix3yEnabled())
         }
+        var equipTiles: [UIView] = []
+        collectViews(in: panel, matchingID: equipTileID, into: &equipTiles)
+        for tile in equipTiles {
+            styleEquipmentTile(tile)
+        }
     }
 
     static func applyTheme(to menuVC: UIViewController) {
@@ -560,9 +574,13 @@ enum TDMenuThemeStyler {
         let panel = optionalView(menuVC, key: "panel")
         if let panel {
             panel.backgroundColor = panelBg
-            panel.layer.cornerRadius = max(panel.layer.cornerRadius, 18)
-            panel.layer.borderWidth = 1.4
-            panel.layer.borderColor = cyanAccent.withAlphaComponent(0.65).cgColor
+            panel.layer.cornerRadius = max(panel.layer.cornerRadius, 20)
+            panel.layer.borderWidth = 1.25
+            panel.layer.borderColor = cyanAccent.withAlphaComponent(0.55).cgColor
+            panel.layer.shadowColor = UIColor.black.cgColor
+            panel.layer.shadowRadius = 22.0
+            panel.layer.shadowOpacity = 0.55
+            panel.layer.shadowOffset = CGSize(width: 0, height: 10)
             installTopGlow(in: panel)
             rethemeSubtree(panel, insidePanel: true)
             installEquipmentEnhancements(in: panel, menuVC: menuVC)
@@ -571,9 +589,9 @@ enum TDMenuThemeStyler {
 
         if let navScroll = optionalView(menuVC, key: "navScroll") {
             navScroll.backgroundColor = sidebarBg
-            navScroll.layer.cornerRadius = 12
-            navScroll.layer.borderWidth = 0.8
-            navScroll.layer.borderColor = borderStroke.withAlphaComponent(0.65).cgColor
+            navScroll.layer.cornerRadius = 14
+            navScroll.layer.borderWidth = 0.9
+            navScroll.layer.borderColor = borderStroke.withAlphaComponent(0.70).cgColor
         }
         if let scroll = optionalView(menuVC, key: "scroll") {
             scroll.backgroundColor = .clear
@@ -588,35 +606,36 @@ enum TDMenuThemeStyler {
             sidebarRule.backgroundColor = ruleStroke
         }
         if let heading = optionalView(menuVC, key: "heading") as? UILabel {
-            heading.textColor = UIColor(red: 0.91, green: 0.97, blue: 1.0, alpha: 1.0)
+            heading.textColor = primaryText
         }
         if let statusLabel = optionalView(menuVC, key: "statusLabel") as? UILabel {
             statusLabel.textColor = cyanAccent
         }
         if let fpsLabel = optionalView(menuVC, key: "fpsLabel") as? UILabel {
-            fpsLabel.textColor = UIColor(red: 0.58, green: 0.67, blue: 0.82, alpha: 1.0)
+            fpsLabel.textColor = secondaryText
         }
         if let closeBtn = optionalView(menuVC, key: "closeButton") as? UIButton {
-            closeBtn.backgroundColor = UIColor(red: 0.17, green: 0.09, blue: 0.16, alpha: 0.95)
-            closeBtn.layer.cornerRadius = max(closeBtn.layer.cornerRadius, 9)
+            closeBtn.backgroundColor = UIColor(red: 0.19, green: 0.08, blue: 0.15, alpha: 0.96)
+            closeBtn.layer.cornerRadius = max(closeBtn.layer.cornerRadius, 10)
             closeBtn.layer.borderWidth = 1.0
-            closeBtn.layer.borderColor = UIColor(red: 0.96, green: 0.36, blue: 0.48, alpha: 0.65).cgColor
-            closeBtn.tintColor = UIColor(red: 0.99, green: 0.55, blue: 0.64, alpha: 1.0)
+            closeBtn.layer.borderColor = UIColor(red: 0.98, green: 0.40, blue: 0.52, alpha: 0.65).cgColor
+            closeBtn.tintColor = UIColor(red: 1.0, green: 0.60, blue: 0.68, alpha: 1.0)
         }
         if let captureBtn = optionalView(menuVC, key: "captureButton") as? UIButton {
-            captureBtn.backgroundColor = UIColor(red: 0.06, green: 0.14, blue: 0.25, alpha: 0.95)
-            captureBtn.layer.cornerRadius = max(captureBtn.layer.cornerRadius, 9)
+            captureBtn.backgroundColor = UIColor(red: 0.055, green: 0.130, blue: 0.255, alpha: 0.96)
+            captureBtn.layer.cornerRadius = max(captureBtn.layer.cornerRadius, 10)
             captureBtn.layer.borderWidth = 1.0
-            captureBtn.layer.borderColor = cyanAccent.withAlphaComponent(0.55).cgColor
+            captureBtn.layer.borderColor = cyanAccent.withAlphaComponent(0.60).cgColor
             captureBtn.tintColor = cyanAccent
         }
         if let fpsControl = optionalView(menuVC, key: "fpsControl") as? UISegmentedControl {
             fpsControl.selectedSegmentTintColor = indigoAccent
             fpsControl.backgroundColor = sidebarBg
+            fpsControl.layer.cornerRadius = 9
             fpsControl.layer.borderWidth = 1.0
-            fpsControl.layer.borderColor = borderStroke.cgColor
+            fpsControl.layer.borderColor = borderStroke.withAlphaComponent(0.85).cgColor
             fpsControl.setTitleTextAttributes([.foregroundColor: UIColor.white], for: .selected)
-            fpsControl.setTitleTextAttributes([.foregroundColor: UIColor(red: 0.68, green: 0.77, blue: 0.90, alpha: 1.0)], for: .normal)
+            fpsControl.setTitleTextAttributes([.foregroundColor: secondaryText], for: .normal)
         }
         if let bubble = optionalView(menuVC, key: "bubble") {
             styleBubble(bubble, accent: cyanAccent)
@@ -636,7 +655,7 @@ enum TDMenuThemeStyler {
     }
 
     private static func installTopGlow(in panel: UIView) {
-        let targetFrame = CGRect(x: 18, y: 0, width: max(60, panel.bounds.width - 36), height: 2.5)
+        let targetFrame = CGRect(x: 24, y: 0, width: max(80, panel.bounds.width - 48), height: 2.5)
         let glow: UIView
         if let existing = panel.subviews.first(where: { $0.accessibilityIdentifier == topGlowID }) {
             glow = existing
@@ -646,29 +665,49 @@ enum TDMenuThemeStyler {
             glow.isUserInteractionEnabled = false
             glow.autoresizingMask = [.flexibleWidth, .flexibleBottomMargin]
             glow.layer.cornerRadius = 1.25
+            glow.layer.masksToBounds = true
             panel.addSubview(glow)
         }
         if glow.frame != targetFrame {
             glow.frame = targetFrame
         }
-        if glow.backgroundColor != cyanAccent {
-            glow.backgroundColor = cyanAccent
+        if glow.backgroundColor != .clear {
+            glow.backgroundColor = .clear
+        }
+        let grad: CAGradientLayer
+        if let existingGrad = glow.layer.sublayers?.first(where: { $0.name == topGlowGradName }) as? CAGradientLayer {
+            grad = existingGrad
+        } else {
+            grad = CAGradientLayer()
+            grad.name = topGlowGradName
+            grad.startPoint = CGPoint(x: 0.0, y: 0.5)
+            grad.endPoint = CGPoint(x: 1.0, y: 0.5)
+            grad.colors = [
+                cyanAccent.withAlphaComponent(0.0).cgColor,
+                cyanAccent.withAlphaComponent(0.95).cgColor,
+                indigoAccent.withAlphaComponent(0.95).cgColor,
+                cyanAccent.withAlphaComponent(0.0).cgColor,
+            ]
+            glow.layer.addSublayer(grad)
+        }
+        if grad.frame != glow.bounds {
+            grad.frame = glow.bounds
         }
     }
 
     private static func styleNavButton(_ btn: UIButton, updateTextAndTint: Bool) {
         let isSelected = btn.isSelected
-        let targetCorner: CGFloat = 10
+        let targetCorner: CGFloat = 11
         if btn.layer.cornerRadius < targetCorner {
             btn.layer.cornerRadius = targetCorner
         }
         let targetBg = isSelected
-            ? UIColor(red: 0.094, green: 0.165, blue: 0.341, alpha: 0.96)
-            : UIColor(red: 0.051, green: 0.075, blue: 0.161, alpha: 0.78)
+            ? cardElevatedBg
+            : UIColor(red: 0.047, green: 0.071, blue: 0.149, alpha: 0.72)
         let targetBorder = isSelected
-            ? cyanAccent.withAlphaComponent(0.75).cgColor
-            : borderStroke.withAlphaComponent(0.45).cgColor
-        let targetBorderWidth: CGFloat = isSelected ? 1.15 : 0.75
+            ? cyanAccent.withAlphaComponent(0.80).cgColor
+            : borderStroke.withAlphaComponent(0.38).cgColor
+        let targetBorderWidth: CGFloat = isSelected ? 1.2 : 0.75
 
         if btn.backgroundColor != targetBg {
             btn.backgroundColor = targetBg
@@ -682,13 +721,13 @@ enum TDMenuThemeStyler {
         guard updateTextAndTint else { return }
         let targetTint = isSelected
             ? cyanAccent
-            : UIColor(red: 0.58, green: 0.67, blue: 0.82, alpha: 1.0)
+            : secondaryText
         if btn.tintColor != targetTint {
             btn.tintColor = targetTint
         }
         let titleColor = isSelected
-            ? UIColor(red: 0.90, green: 0.97, blue: 1.0, alpha: 1.0)
-            : UIColor(red: 0.65, green: 0.73, blue: 0.87, alpha: 1.0)
+            ? primaryText
+            : UIColor(red: 0.72, green: 0.80, blue: 0.92, alpha: 1.0)
         if btn.titleColor(for: .normal) != titleColor {
             btn.setTitleColor(titleColor, for: .normal)
         }
@@ -702,39 +741,63 @@ enum TDMenuThemeStyler {
         let tiles = foundTiles.sorted { $0.tag < $1.tag }
         guard let container = tiles[0].superview else { return }
 
+        for tile in tiles {
+            styleEquipmentTile(tile)
+        }
+
         let existingRow = container.subviews.first { $0.accessibilityIdentifier == fullSlotTileID } as? KTOptionRow
-        if let existingRow {
-            existingRow.syncState(isFullSlotEnabled())
+        let existingHint = container.subviews.first { $0.accessibilityIdentifier == equipHintBannerID }
+        if existingRow != nil || existingHint != nil {
+            existingRow?.syncState(isFullSlotEnabled())
         } else {
             let minY = tiles.map(\.frame.minY).min() ?? 0
             let minX = tiles.map(\.frame.minX).min() ?? 12
             let maxX = tiles.map(\.frame.maxX).max() ?? max(220, container.bounds.width - 12)
-            let rowH: CGFloat = 38.0
-            let shiftY: CGFloat = 46.0
+            let bannerW = max(140, maxX - minX)
 
-            // Update helper note text above the grid if present
-            for sub in container.subviews {
-                if let lbl = sub as? UILabel,
-                   let txt = lbl.text,
-                   (txt.contains("đổi thứ tự") || txt.contains("Giữ để")) {
-                    lbl.text = "Chạm: chọn đồ • Kéo thả (hoặc giữ 0.28s): đổi thứ tự"
+            // Remove the native bottom instruction note (+ paired icon & hairline) below the tiles
+            // so the usage description lives cleanly ABOVE the equipment grid instead.
+            var removedBottomNote = false
+            let noteLabels = container.subviews.compactMap { $0 as? UILabel }.filter { lbl in
+                guard let txt = lbl.text else { return false }
+                return txt.contains("đổi thứ tự") || txt.contains("Giữ để") || txt.contains("Một nút kích hoạt")
+            }
+            for lbl in noteLabels {
+                removedBottomNote = true
+                let refY = lbl.frame.minY
+                for sub in container.subviews {
+                    if sub === lbl { continue }
+                    let dy = sub.frame.minY - refY
+                    let nearNote = dy >= -14.0 && dy <= 10.0
+                    let isNoteHairline = nearNote && sub.frame.height <= 1.5
+                    let isNoteIcon = nearNote && (sub is UIImageView) && sub.frame.width <= 24.0
+                    if isNoteHairline || isNoteIcon {
+                        sub.removeFromSuperview()
+                    }
                 }
+                lbl.removeFromSuperview()
             }
 
-            // Shift grid tiles and anything below down once to make room for the checkbox option
+            let hintH: CGFloat = 40.0
+            let gap1: CGFloat = 6.0
+            let rowH: CGFloat = 42.0
+            let gap2: CGFloat = 8.0
+            let shiftY: CGFloat = hintH + gap1 + rowH + gap2
+
+            // Shift grid tiles and anything at/below minY down once to make room above the grid
             for sub in container.subviews {
                 if sub.frame.minY >= minY - 1.0 {
                     sub.frame.origin.y += shiftY
                 }
             }
-            if let scroll = container as? UIScrollView {
-                var sz = scroll.contentSize
-                sz.height += shiftY
-                scroll.contentSize = sz
-            }
+
+            let hintBanner = buildEquipmentHintBanner(
+                frame: CGRect(x: minX, y: minY, width: bannerW, height: hintH)
+            )
+            container.addSubview(hintBanner)
 
             let row = KTOptionRow(
-                frame: CGRect(x: minX, y: minY, width: max(120, maxX - minX), height: rowH),
+                frame: CGRect(x: minX, y: minY + hintH + gap1, width: bannerW, height: rowH),
                 title: "Chỉ đổi khi full đồ",
                 subtitle: "Đủ 6 ô mới bán & đổi",
                 onBadge: "FULL 6 Ô",
@@ -747,6 +810,27 @@ enum TDMenuThemeStyler {
                 setFullSlotEnabled(newVal)
             }
             container.addSubview(row)
+
+            let newBottomY = container.subviews.map(\.frame.maxY).max() ?? 0
+            if let scroll = optionalView(menuVC, key: "scroll") as? UIScrollView {
+                let pageContent = optionalView(menuVC, key: "pageContent")
+                if container === pageContent && container !== scroll {
+                    var pf = container.frame
+                    pf.size.height = removedBottomNote ? (newBottomY + 14.0) : (pf.size.height + shiftY)
+                    container.frame = pf
+                    var sz = scroll.contentSize
+                    sz.height = max(pf.size.height, sz.height + (removedBottomNote ? (shiftY - 34.0) : shiftY))
+                    scroll.contentSize = sz
+                } else if container === scroll {
+                    var sz = scroll.contentSize
+                    sz.height = removedBottomNote ? (newBottomY + 14.0) : (sz.height + shiftY)
+                    scroll.contentSize = sz
+                }
+            } else if let scroll = container as? UIScrollView {
+                var sz = scroll.contentSize
+                sz.height = removedBottomNote ? (newBottomY + 14.0) : (sz.height + shiftY)
+                scroll.contentSize = sz
+            }
         }
 
         // Set up or refresh drag-and-drop coordinator for the 8 equipment tiles
@@ -760,6 +844,91 @@ enum TDMenuThemeStyler {
         coord.menuVC = menuVC
         coord.container = container
         coord.configureTiles(tiles)
+    }
+
+    private static func buildEquipmentHintBanner(frame: CGRect) -> UIView {
+        let banner = UIView(frame: frame)
+        banner.accessibilityIdentifier = equipHintBannerID
+        banner.autoresizingMask = [.flexibleWidth]
+        banner.backgroundColor = UIColor(red: 0.047, green: 0.118, blue: 0.243, alpha: 0.94)
+        banner.layer.cornerRadius = 10
+        banner.layer.borderWidth = 1.0
+        banner.layer.borderColor = cyanAccent.withAlphaComponent(0.45).cgColor
+        banner.isUserInteractionEnabled = false
+
+        let accentBar = UIView(frame: CGRect(x: 0, y: 7, width: 3.5, height: max(12, frame.height - 14)))
+        accentBar.backgroundColor = cyanAccent
+        accentBar.layer.cornerRadius = 1.75
+        accentBar.autoresizingMask = [.flexibleHeight]
+        banner.addSubview(accentBar)
+
+        let icon = UIImageView(frame: CGRect(x: 11, y: (frame.height - 16) * 0.5, width: 16, height: 16))
+        if #available(iOS 13.0, *) {
+            let cfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+            icon.image = UIImage(systemName: "hand.tap.fill", withConfiguration: cfg)
+                ?? UIImage(systemName: "info.circle.fill", withConfiguration: cfg)
+        }
+        icon.contentMode = .scaleAspectFit
+        icon.tintColor = cyanAccent
+        icon.autoresizingMask = [.flexibleTopMargin, .flexibleBottomMargin]
+        banner.addSubview(icon)
+
+        let textX: CGFloat = 34
+        let lbl = UILabel(frame: CGRect(x: textX, y: 3, width: max(80, frame.width - textX - 10), height: frame.height - 6))
+        lbl.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        lbl.numberOfLines = 2
+        lbl.lineBreakMode = .byWordWrapping
+        lbl.adjustsFontSizeToFitWidth = true
+        lbl.minimumScaleFactor = 0.82
+        lbl.font = .systemFont(ofSize: 11, weight: .medium)
+        lbl.textColor = UIColor(red: 0.82, green: 0.93, blue: 1.0, alpha: 1.0)
+        lbl.text = "Chạm ô: chọn/bỏ đồ • Kéo ≡ hoặc giữ 0.28s: kéo thả đổi vị trí"
+        banner.addSubview(lbl)
+
+        return banner
+    }
+
+    private static func styleEquipmentTile(_ tile: UIView) {
+        let isSelected = (tile.accessibilityValue ?? "").localizedCaseInsensitiveContains("Bật")
+        let targetCorner: CGFloat = 11
+        if tile.layer.cornerRadius != targetCorner {
+            tile.layer.cornerRadius = targetCorner
+        }
+        let targetBg = isSelected
+            ? UIColor(red: 0.063, green: 0.145, blue: 0.286, alpha: 0.98)
+            : UIColor(red: 0.055, green: 0.078, blue: 0.157, alpha: 0.92)
+        let targetBorder = isSelected
+            ? cyanAccent.withAlphaComponent(0.78).cgColor
+            : borderStroke.withAlphaComponent(0.72).cgColor
+        let targetBorderWidth: CGFloat = isSelected ? 1.25 : 0.9
+
+        if tile.backgroundColor != targetBg {
+            tile.backgroundColor = targetBg
+        }
+        if tile.layer.borderColor != targetBorder {
+            tile.layer.borderColor = targetBorder
+        }
+        if tile.layer.borderWidth != targetBorderWidth {
+            tile.layer.borderWidth = targetBorderWidth
+        }
+
+        for sub in tile.subviews {
+            if sub.accessibilityIdentifier == dragHandleID { continue }
+            if let lbl = sub as? UILabel {
+                let txt = lbl.text ?? ""
+                if txt == "✓" {
+                    lbl.textColor = emeraldAccent
+                } else if txt == "×" {
+                    lbl.textColor = secondaryText
+                } else if txt.hasPrefix("#") {
+                    lbl.textColor = isSelected ? cyanAccent : secondaryText
+                } else {
+                    lbl.textColor = isSelected ? primaryText : secondaryText
+                }
+            } else if let img = sub as? UIImageView {
+                img.alpha = isSelected ? 1.0 : 0.72
+            }
+        }
     }
 
     private static func installModSkinEnhancements(in panel: UIView, menuVC: UIViewController) {
@@ -777,8 +946,8 @@ enum TDMenuThemeStyler {
         }
 
         let minY = max(4.0, pageContent.subviews.map(\.frame.minY).min() ?? 6.0)
-        let rowH: CGFloat = 38.0
-        let shiftY: CGFloat = 46.0
+        let rowH: CGFloat = 42.0
+        let shiftY: CGFloat = 50.0
 
         for sub in pageContent.subviews {
             sub.frame.origin.y += shiftY
@@ -813,21 +982,27 @@ enum TDMenuThemeStyler {
         view.layer.borderWidth = 1.8
         view.layer.borderColor = accent.withAlphaComponent(0.92).cgColor
         view.layer.shadowColor = accent.cgColor
-        view.layer.shadowRadius = 8.0
-        view.layer.shadowOpacity = 0.55
+        view.layer.shadowRadius = 10.0
+        view.layer.shadowOpacity = 0.50
         view.layer.shadowOffset = .zero
         if let btn = view as? UIButton {
             btn.tintColor = accent
-            btn.setTitleColor(UIColor(red: 0.90, green: 0.97, blue: 1.0, alpha: 1.0), for: .normal)
+            btn.setTitleColor(primaryText, for: .normal)
         }
         rethemeSubtree(view, insidePanel: false)
     }
 
     private static func rethemeSubtree(_ view: UIView, insidePanel: Bool) {
-        if view.accessibilityIdentifier == fullSlotTileID ||
-            view.accessibilityIdentifier == antiHistoryTileID ||
-            view.accessibilityIdentifier == dragHandleID ||
-            view.accessibilityIdentifier == topGlowID {
+        let aid = view.accessibilityIdentifier
+        if aid == fullSlotTileID ||
+            aid == equipHintBannerID ||
+            aid == antiHistoryTileID ||
+            aid == dragHandleID ||
+            aid == topGlowID {
+            return
+        }
+        if aid == equipTileID {
+            styleEquipmentTile(view)
             return
         }
         rethemeSingleView(view, insidePanel: insidePanel)
@@ -837,12 +1012,24 @@ enum TDMenuThemeStyler {
     }
 
     private static func rethemeSingleView(_ view: UIView, insidePanel: Bool) {
-        if view.accessibilityIdentifier == fullSlotTileID ||
-            view.accessibilityIdentifier == antiHistoryTileID ||
-            view.accessibilityIdentifier == dragHandleID ||
-            view.accessibilityIdentifier == topGlowID {
+        let aid = view.accessibilityIdentifier
+        if aid == fullSlotTileID ||
+            aid == equipHintBannerID ||
+            aid == antiHistoryTileID ||
+            aid == dragHandleID ||
+            aid == topGlowID {
             return
         }
+
+        if let tdRowClass, view.isKind(of: tdRowClass) {
+            styleNativeTDRow(view)
+            return
+        }
+        if let tdSliderClass, view.isKind(of: tdSliderClass) {
+            styleNativeTDSlider(view)
+            return
+        }
+
         if let sw = view as? UISwitch {
             sw.onTintColor = cyanAccent
             sw.tintColor = borderStroke
@@ -854,12 +1041,14 @@ enum TDMenuThemeStyler {
         } else if let seg = view as? UISegmentedControl {
             seg.selectedSegmentTintColor = indigoAccent
             seg.backgroundColor = sidebarBg
+            seg.layer.cornerRadius = 8
             seg.layer.borderWidth = 1.0
             seg.layer.borderColor = borderStroke.cgColor
             seg.setTitleTextAttributes([.foregroundColor: UIColor.white], for: .selected)
-            seg.setTitleTextAttributes([.foregroundColor: UIColor(red: 0.68, green: 0.77, blue: 0.90, alpha: 1.0)], for: .normal)
+            seg.setTitleTextAttributes([.foregroundColor: secondaryText], for: .normal)
         } else if let img = view as? UIImageView {
-            if let tc = img.tintColor, isGreenish(tc) {
+            if let tc = img.tintColor,
+               isGreenish(tc) || (tc == .white && img.bounds.width > 0 && img.bounds.width <= 20 && img.bounds.height <= 20) {
                 img.tintColor = cyanAccent
             }
         } else if let lbl = view as? UILabel {
@@ -867,7 +1056,7 @@ enum TDMenuThemeStyler {
                 if isGreenish(col) {
                     lbl.textColor = cyanAccent
                 } else if isMutedOrDarkText(col) {
-                    lbl.textColor = UIColor(red: 0.86, green: 0.92, blue: 0.99, alpha: 1.0)
+                    lbl.textColor = primaryText
                 }
             }
         } else if let blur = view as? UIVisualEffectView {
@@ -875,7 +1064,7 @@ enum TDMenuThemeStyler {
                 objc_setAssociatedObject(blur, &styledBlurAssocKey, true as NSNumber, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
                 blur.effect = UIBlurEffect(style: .dark)
             }
-            blur.contentView.backgroundColor = cardBg.withAlphaComponent(0.72)
+            blur.contentView.backgroundColor = cardBg.withAlphaComponent(0.76)
         }
 
         if let bg = view.backgroundColor {
@@ -888,8 +1077,8 @@ enum TDMenuThemeStyler {
                 case .card:
                     view.backgroundColor = cardBg
                     if view.layer.cornerRadius >= 6 {
-                        view.layer.cornerRadius = max(view.layer.cornerRadius, 10)
-                        view.layer.borderWidth = max(view.layer.borderWidth, 0.9)
+                        view.layer.cornerRadius = max(view.layer.cornerRadius, 12)
+                        view.layer.borderWidth = max(view.layer.borderWidth, 1.0)
                         view.layer.borderColor = borderStroke.withAlphaComponent(0.85).cgColor
                     }
                 case .none:
@@ -903,6 +1092,70 @@ enum TDMenuThemeStyler {
         }
 
         rethemeLayer(view.layer)
+    }
+
+    private static func styleNativeTDRow(_ row: UIView) {
+        let badgeLbl = optionalView(row, key: "badge") as? UILabel
+        let badgeText = (badgeLbl?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let isOnBadge = badgeText == "BẬT" || badgeText == "ON" || badgeText == "ACTIVE"
+        let isOffBadge = badgeText == "TẮT" || badgeText == "OFF"
+
+        row.backgroundColor = isOnBadge ? cardElevatedBg : cardBg
+        row.layer.cornerRadius = max(row.layer.cornerRadius, 12)
+        row.layer.borderWidth = isOnBadge ? 1.15 : 0.95
+        row.layer.borderColor = (isOnBadge ? cyanAccent.withAlphaComponent(0.60) : borderStroke.withAlphaComponent(0.85)).cgColor
+
+        if let titleLbl = optionalView(row, key: "title") as? UILabel {
+            titleLbl.textColor = primaryText
+        }
+        if let detailLbl = optionalView(row, key: "detail") as? UILabel {
+            detailLbl.textColor = secondaryText
+        }
+        if let badgeLbl {
+            badgeLbl.layer.cornerRadius = max(badgeLbl.layer.cornerRadius, 7)
+            badgeLbl.layer.masksToBounds = true
+            if isOnBadge {
+                badgeLbl.backgroundColor = emeraldAccent.withAlphaComponent(0.22)
+                badgeLbl.textColor = UIColor(red: 0.43, green: 0.96, blue: 0.78, alpha: 1.0)
+                badgeLbl.layer.borderWidth = 0.85
+                badgeLbl.layer.borderColor = emeraldAccent.withAlphaComponent(0.70).cgColor
+            } else if isOffBadge {
+                badgeLbl.backgroundColor = UIColor(red: 0.118, green: 0.161, blue: 0.286, alpha: 0.95)
+                badgeLbl.textColor = secondaryText
+                badgeLbl.layer.borderWidth = 0.75
+                badgeLbl.layer.borderColor = borderStroke.withAlphaComponent(0.80).cgColor
+            } else if !(badgeLbl.text ?? "").isEmpty {
+                badgeLbl.backgroundColor = indigoAccent.withAlphaComponent(0.25)
+                badgeLbl.textColor = UIColor(red: 0.76, green: 0.85, blue: 1.0, alpha: 1.0)
+                badgeLbl.layer.borderWidth = 0.75
+                badgeLbl.layer.borderColor = indigoAccent.withAlphaComponent(0.65).cgColor
+            }
+        }
+        if let iconView = optionalView(row, key: "icon") as? UIImageView {
+            if let tc = iconView.tintColor, isGreenish(tc) || tc == .white {
+                iconView.tintColor = isOnBadge ? cyanAccent : UIColor(red: 0.72, green: 0.84, blue: 0.98, alpha: 1.0)
+            }
+        }
+    }
+
+    private static func styleNativeTDSlider(_ sliderRow: UIView) {
+        sliderRow.backgroundColor = cardBg
+        sliderRow.layer.cornerRadius = max(sliderRow.layer.cornerRadius, 12)
+        sliderRow.layer.borderWidth = 0.95
+        sliderRow.layer.borderColor = borderStroke.withAlphaComponent(0.85).cgColor
+
+        if let captionLbl = optionalView(sliderRow, key: "caption") as? UILabel {
+            captionLbl.textColor = primaryText
+        }
+        if let valueLbl = optionalView(sliderRow, key: "valueLabel") as? UILabel {
+            valueLbl.textColor = cyanAccent
+            valueLbl.font = .monospacedDigitSystemFont(ofSize: max(11.5, valueLbl.font.pointSize), weight: .bold)
+        }
+        if let slider = optionalView(sliderRow, key: "slider") as? UISlider {
+            slider.minimumTrackTintColor = cyanAccent
+            slider.maximumTrackTintColor = borderStroke
+            slider.thumbTintColor = .white
+        }
     }
 
     private static func rethemeLayer(_ layer: CALayer) {
@@ -1041,36 +1294,37 @@ private final class KTOptionRow: UIView {
     }
 
     private func setup() {
-        backgroundColor = UIColor(red: 0.086, green: 0.118, blue: 0.220, alpha: 0.96)
-        layer.cornerRadius = 10
+        backgroundColor = UIColor(red: 0.071, green: 0.102, blue: 0.196, alpha: 0.96)
+        layer.cornerRadius = 12
         layer.borderWidth = 1.0
         layer.borderColor = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.55).cgColor
         isUserInteractionEnabled = true
 
-        checkBox.layer.cornerRadius = 5
+        checkBox.layer.cornerRadius = 6
         checkBox.layer.borderWidth = 1.4
         addSubview(checkBox)
 
         if #available(iOS 13.0, *) {
-            let cfg = UIImage.SymbolConfiguration(pointSize: 11, weight: .bold)
+            let cfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)
             checkIcon.image = UIImage(systemName: "checkmark", withConfiguration: cfg)
         }
         checkIcon.contentMode = .scaleAspectFit
-        checkIcon.tintColor = UIColor(red: 0.043, green: 0.063, blue: 0.125, alpha: 1.0)
+        checkIcon.tintColor = UIColor(red: 0.039, green: 0.055, blue: 0.118, alpha: 1.0)
         checkBox.addSubview(checkIcon)
 
-        titleLbl.font = .systemFont(ofSize: 12, weight: .semibold)
-        titleLbl.textColor = .white
+        titleLbl.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        titleLbl.textColor = UIColor(red: 0.941, green: 0.969, blue: 1.0, alpha: 1.0)
         addSubview(titleLbl)
 
-        subLbl.font = .systemFont(ofSize: 10, weight: .regular)
-        subLbl.textColor = UIColor(red: 0.580, green: 0.639, blue: 0.722, alpha: 1.0)
+        subLbl.font = .systemFont(ofSize: 10.5, weight: .regular)
+        subLbl.textColor = UIColor(red: 0.608, green: 0.690, blue: 0.824, alpha: 1.0)
         addSubview(subLbl)
 
         badgeLbl.font = .systemFont(ofSize: 10, weight: .bold)
         badgeLbl.textAlignment = .center
-        badgeLbl.layer.cornerRadius = 6
+        badgeLbl.layer.cornerRadius = 7
         badgeLbl.layer.masksToBounds = true
+        badgeLbl.layer.borderWidth = 0.8
         addSubview(badgeLbl)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
@@ -1081,45 +1335,58 @@ private final class KTOptionRow: UIView {
         super.layoutSubviews()
         let h = bounds.height
         let w = bounds.width
-        checkBox.frame = CGRect(x: 10, y: (h - 20) * 0.5, width: 20, height: 20)
-        checkIcon.frame = checkBox.bounds.insetBy(dx: 3, dy: 3)
+        checkBox.frame = CGRect(x: 11, y: (h - 22) * 0.5, width: 22, height: 22)
+        checkIcon.frame = checkBox.bounds.insetBy(dx: 4, dy: 4)
 
-        let badgeW: CGFloat = 62
-        badgeLbl.frame = CGRect(x: w - badgeW - 10, y: (h - 20) * 0.5, width: badgeW, height: 20)
+        let badgeW: CGFloat = 68
+        let badgeH: CGFloat = 22
+        badgeLbl.frame = CGRect(x: w - badgeW - 10, y: (h - badgeH) * 0.5, width: badgeW, height: badgeH)
 
-        let textX: CGFloat = 38
+        let textX: CGFloat = 41
         let textW = max(60, w - textX - badgeW - 16)
-        titleLbl.frame = CGRect(x: textX, y: 4, width: textW, height: 15)
-        subLbl.frame = CGRect(x: textX, y: 20, width: textW, height: 13)
+        titleLbl.frame = CGRect(x: textX, y: max(4, (h - 30) * 0.5), width: textW, height: 16)
+        subLbl.frame = CGRect(x: textX, y: titleLbl.frame.maxY + 1, width: textW, height: 13)
     }
 
     func syncState(_ value: Bool) {
         checked = value
         let cyan = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 1.0)
-        let darkBg = UIColor(red: 0.043, green: 0.063, blue: 0.125, alpha: 1.0)
-        let border = UIColor(red: 0.165, green: 0.216, blue: 0.369, alpha: 1.0)
+        let emerald = UIColor(red: 0.165, green: 0.855, blue: 0.620, alpha: 1.0)
+        let darkBg = UIColor(red: 0.039, green: 0.055, blue: 0.118, alpha: 1.0)
+        let border = UIColor(red: 0.169, green: 0.239, blue: 0.427, alpha: 1.0)
 
         checkIcon.isHidden = !checked
         if checked {
+            backgroundColor = UIColor(red: 0.098, green: 0.141, blue: 0.267, alpha: 0.98)
             checkBox.backgroundColor = cyan
             checkBox.layer.borderColor = cyan.cgColor
-            layer.borderColor = cyan.withAlphaComponent(0.65).cgColor
+            layer.borderColor = cyan.withAlphaComponent(0.68).cgColor
             badgeLbl.text = onBadgeText
-            badgeLbl.textColor = darkBg
-            badgeLbl.backgroundColor = cyan
+            badgeLbl.textColor = UIColor(red: 0.43, green: 0.96, blue: 0.78, alpha: 1.0)
+            badgeLbl.backgroundColor = emerald.withAlphaComponent(0.22)
+            badgeLbl.layer.borderColor = emerald.withAlphaComponent(0.72).cgColor
         } else {
+            backgroundColor = UIColor(red: 0.071, green: 0.102, blue: 0.196, alpha: 0.96)
             checkBox.backgroundColor = darkBg
             checkBox.layer.borderColor = UIColor(red: 0.45, green: 0.52, blue: 0.65, alpha: 1.0).cgColor
             layer.borderColor = border.cgColor
             badgeLbl.text = offBadgeText
-            badgeLbl.textColor = UIColor(red: 0.65, green: 0.72, blue: 0.85, alpha: 1.0)
-            badgeLbl.backgroundColor = UIColor(red: 0.14, green: 0.18, blue: 0.30, alpha: 1.0)
+            badgeLbl.textColor = UIColor(red: 0.65, green: 0.73, blue: 0.86, alpha: 1.0)
+            badgeLbl.backgroundColor = UIColor(red: 0.118, green: 0.161, blue: 0.286, alpha: 0.95)
+            badgeLbl.layer.borderColor = border.cgColor
         }
     }
 
     @objc private func handleTap() {
         let next = !checked
         syncState(next)
+        UIView.animate(withDuration: 0.09, animations: {
+            self.transform = CGAffineTransform(scaleX: 0.985, y: 0.985)
+        }) { _ in
+            UIView.animate(withDuration: 0.12) {
+                self.transform = .identity
+            }
+        }
         onToggle?(next)
     }
 }
@@ -1182,21 +1449,21 @@ private final class KTEquipDragCoordinator: NSObject {
 
             // Also attach a crisp top-right drag handle ("≡") with 0s-delay UIPanGestureRecognizer
             if tile.subviews.first(where: { $0.accessibilityIdentifier == TDMenuThemeStyler.dragHandleID }) == nil {
-                let handle = UIView(frame: CGRect(x: max(0, tile.bounds.width - 24), y: 3, width: 21, height: 18))
+                let handle = UIView(frame: CGRect(x: max(0, tile.bounds.width - 26), y: 3, width: 23, height: 19))
                 handle.accessibilityIdentifier = TDMenuThemeStyler.dragHandleID
-                handle.backgroundColor = UIColor(red: 0.055, green: 0.085, blue: 0.18, alpha: 0.85)
-                handle.layer.cornerRadius = 5
-                handle.layer.borderWidth = 0.75
-                handle.layer.borderColor = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.45).cgColor
+                handle.backgroundColor = UIColor(red: 0.043, green: 0.075, blue: 0.165, alpha: 0.90)
+                handle.layer.cornerRadius = 6
+                handle.layer.borderWidth = 0.85
+                handle.layer.borderColor = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.55).cgColor
                 handle.autoresizingMask = [.flexibleLeftMargin, .flexibleBottomMargin]
                 handle.isUserInteractionEnabled = true
 
                 if #available(iOS 13.0, *) {
                     let icon = UIImageView(frame: handle.bounds.insetBy(dx: 4, dy: 3))
-                    let cfg = UIImage.SymbolConfiguration(pointSize: 9, weight: .bold)
+                    let cfg = UIImage.SymbolConfiguration(pointSize: 10, weight: .bold)
                     icon.image = UIImage(systemName: "line.3.horizontal", withConfiguration: cfg)
                     icon.contentMode = .scaleAspectFit
-                    icon.tintColor = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.92)
+                    icon.tintColor = UIColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 0.96)
                     handle.addSubview(icon)
                 }
 
