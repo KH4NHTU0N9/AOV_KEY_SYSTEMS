@@ -18,12 +18,14 @@ typedef struct segment_command_64 kt_segment_command_t;
 typedef struct section_64 kt_section_t;
 typedef struct nlist_64 kt_nlist_t;
 #define KT_LC_SEGMENT LC_SEGMENT_64
+#define KT_MH_MAGIC MH_MAGIC_64
 #else
 typedef struct mach_header kt_mach_header_t;
 typedef struct segment_command kt_segment_command_t;
 typedef struct section kt_section_t;
 typedef struct nlist kt_nlist_t;
 #define KT_LC_SEGMENT LC_SEGMENT
+#define KT_MH_MAGIC MH_MAGIC
 #endif
 
 struct kt_rebindings_entry {
@@ -56,11 +58,11 @@ static void perform_rebinding_with_section(struct kt_rebindings_entry *rebinding
                                            intptr_t slide,
                                            kt_nlist_t *symtab,
                                            char *strtab,
-                                           uint32_t *indirect_symtab) {
+                                           uint32_t *indirect_symtab,
+                                           bool is_writable_seg) {
     uint32_t *indirect_symbol_indices = indirect_symtab + section->reserved1;
     void **indirect_symbol_bindings = (void **)((uintptr_t)slide + section->addr);
-    vm_prot_t orig_prot = VM_PROT_READ | VM_PROT_WRITE;
-    bool changed_prot = false;
+    bool changed_prot = is_writable_seg;
 
     for (uint32_t i = 0; i < section->size / sizeof(void *); i++) {
         uint32_t symtab_index = indirect_symbol_indices[i];
@@ -84,15 +86,18 @@ static void perform_rebinding_with_section(struct kt_rebindings_entry *rebinding
                     *(cur->rebindings[j].replaced) = indirect_symbol_bindings[i];
                 }
                 if (!changed_prot) {
+                    vm_address_t page_start = trunc_page((vm_address_t)indirect_symbol_bindings);
+                    vm_address_t page_end = round_page((vm_address_t)indirect_symbol_bindings + (vm_size_t)section->size);
+                    vm_size_t prot_len = page_end > page_start ? (page_end - page_start) : vm_page_size;
                     kern_return_t kr = vm_protect(
                         mach_task_self(),
-                        (vm_address_t)indirect_symbol_bindings,
-                        (vm_size_t)section->size,
+                        page_start,
+                        prot_len,
                         0,
                         VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY
                     );
                     if (kr != KERN_SUCCESS) {
-                        // Skip read-only __DATA_CONST / __AUTH_CONST on jailed iOS safely
+                        // Skip strictly read-only sections safely on jailed iOS
                         return;
                     }
                     changed_prot = true;
@@ -103,14 +108,12 @@ static void perform_rebinding_with_section(struct kt_rebindings_entry *rebinding
         }
     next_slot:;
     }
-    (void)orig_prot;
 }
 
 static void rebind_symbols_for_image(struct kt_rebindings_entry *rebindings,
                                      const struct mach_header *header,
                                      intptr_t slide) {
-    Dl_info info;
-    if (dladdr(header, &info) == 0) {
+    if (!header || header->magic != KT_MH_MAGIC) {
         return;
     }
 
@@ -149,15 +152,18 @@ static void rebind_symbols_for_image(struct kt_rebindings_entry *rebindings,
         if (cur_seg_cmd->cmd != KT_LC_SEGMENT) {
             continue;
         }
-        // On non-jailbroken iOS, only mutate __DATA (anogs __got and __la_symbol_ptr live in __DATA)
-        if (strcmp(cur_seg_cmd->segname, SEG_DATA) != 0) {
+        bool is_data = (strcmp(cur_seg_cmd->segname, SEG_DATA) == 0);
+        bool is_data_const = (strcmp(cur_seg_cmd->segname, "__DATA_CONST") == 0);
+        if (!is_data && !is_data_const) {
             continue;
         }
+        // Only assume directly writable for __DATA when SG_READ_ONLY (0x10) is not set and VM_PROT_WRITE is active.
+        bool writable = is_data && ((cur_seg_cmd->initprot & VM_PROT_WRITE) != 0) && ((cur_seg_cmd->flags & 0x10) == 0);
         for (uint32_t j = 0; j < cur_seg_cmd->nsects; j++) {
             kt_section_t *sect = (kt_section_t *)(cur + sizeof(kt_segment_command_t)) + j;
             uint8_t stype = (uint8_t)(sect->flags & SECTION_TYPE);
             if (stype == S_LAZY_SYMBOL_POINTERS || stype == S_NON_LAZY_SYMBOL_POINTERS) {
-                perform_rebinding_with_section(rebindings, sect, slide, symtab, strtab, indirect_symtab);
+                perform_rebinding_with_section(rebindings, sect, slide, symtab, strtab, indirect_symtab, writable);
             }
         }
     }

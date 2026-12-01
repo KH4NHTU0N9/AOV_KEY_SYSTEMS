@@ -150,4 +150,13 @@ final class KTCleanMirrorTests: XCTestCase {
         XCTAssertFalse(KTCleanMirrorResolvePath(liveBundle, mirrorApp, "\(liveBundle)/Frameworks/KTAOV.framework/KTAOV", &buf, buf.count))
         XCTAssertFalse(KTCleanMirrorResolvePath(liveBundle, mirrorApp, "\(liveBundle)/AoVCheat.zip", &buf, buf.count))
     }
+
+    func testCleanMirrorInstallInitializesFishhookIdempotently() {
+        KTCleanMirrorInstall()
+        KTCleanMirrorInstall()
+        _ = KTCleanMirrorIsReady()
+        // Normal stat outside bundle must still work cleanly through hooked stat()
+        var st = stat()
+        XCTAssertEqual(stat("/tmp", &st), 0)
+    }
 }

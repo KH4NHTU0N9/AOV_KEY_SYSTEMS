@@ -507,6 +507,21 @@ static void kt_install_fishhook_once() {
     bool expected = false;
     if (!sHooksInstalled.compare_exchange_strong(expected, true)) return;
 
+    // Pre-resolve canonical libSystem implementations via dlsym so orig_* never points
+    // to another image's lazy __stub_helper (which would restore that image's GOT/stub on first call).
+    orig_open = reinterpret_cast<decltype(orig_open)>(dlsym(RTLD_DEFAULT, "open"));
+    orig_open_nocancel = reinterpret_cast<decltype(orig_open_nocancel)>(dlsym(RTLD_DEFAULT, "open$NOCANCEL"));
+    orig_openat = reinterpret_cast<decltype(orig_openat)>(dlsym(RTLD_DEFAULT, "openat"));
+    orig_fopen = reinterpret_cast<decltype(orig_fopen)>(dlsym(RTLD_DEFAULT, "fopen"));
+    orig_fopen_extsn = reinterpret_cast<decltype(orig_fopen_extsn)>(dlsym(RTLD_DEFAULT, "fopen$DARWIN_EXTSN"));
+    orig_stat = reinterpret_cast<decltype(orig_stat)>(dlsym(RTLD_DEFAULT, "stat"));
+    orig_lstat = reinterpret_cast<decltype(orig_lstat)>(dlsym(RTLD_DEFAULT, "lstat"));
+    orig_fstatat = reinterpret_cast<decltype(orig_fstatat)>(dlsym(RTLD_DEFAULT, "fstatat"));
+    orig_access = reinterpret_cast<decltype(orig_access)>(dlsym(RTLD_DEFAULT, "access"));
+    orig_faccessat = reinterpret_cast<decltype(orig_faccessat)>(dlsym(RTLD_DEFAULT, "faccessat"));
+    orig_dyld_get_image_name = reinterpret_cast<decltype(orig_dyld_get_image_name)>(dlsym(RTLD_DEFAULT, "_dyld_get_image_name"));
+    orig_dladdr = reinterpret_cast<decltype(orig_dladdr)>(dlsym(RTLD_DEFAULT, "dladdr"));
+
     _dyld_register_func_for_add_image(kt_on_image_added);
 
     struct kt_rebinding rebs[] = {
