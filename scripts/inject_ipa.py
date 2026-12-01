@@ -14,6 +14,13 @@ import zipfile
 from pathlib import Path
 from urllib.parse import urlparse
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import patch_anogs_antiban  # noqa: E402
+import patch_ktaov_fullslot  # noqa: E402
+
 MH_MAGIC_64 = 0xFEEDFACF
 FAT_MAGIC = 0xCAFEBABE
 FAT_CIGAM = 0xBEBAFECA
@@ -349,6 +356,8 @@ def build_ipa(
     short_version: str | None = None,
     anogs_bin_path: Path | None = None,
     clean_mirror_zip: Path | None = None,
+    patch_anogs: bool = False,
+    patch_ktaov_fullslot_flag: bool = False,
     title: str = "KT AOV",
     subtitle: str = "Enter your activation key",
     allow_http: bool = False,
@@ -421,6 +430,9 @@ def build_ipa(
         print(f"    LC_LOAD_DYLIB added ({dylib_install}): {added}")
         if target_mode == "awscognito" or (target_fw and target_fw.name == "AWSCognito.framework"):
             patch_awscognito_optional(raw_target, menu_name, github_url=github_url)
+        elif patch_ktaov_fullslot_flag and target_fw and target_fw.name == "KTAOV.framework":
+            ktaov_patched = patch_ktaov_fullslot.patch_ktaov_bytes(raw_target)
+            print(f"    Applied {ktaov_patched} KTAOV fullslot patches")
         target_bin.write_bytes(raw_target)
         os.chmod(target_bin, 0o755)
 
@@ -431,8 +443,26 @@ def build_ipa(
             if not anogs_dst.parent.exists():
                 raise FileNotFoundError(f"anogs.framework missing in {app_dir}")
             shutil.copy2(anogs_bin_path, anogs_dst)
+            if patch_anogs:
+                state, changed = patch_anogs_antiban.patch_anogs_file(anogs_dst, in_place=True, revert_stray=True)
+                print(f"    Verified/normalized anogs ({state}, changed={changed})")
             os.chmod(anogs_dst, 0o755)
             print(f"    Replaced anogs.framework/anogs from {anogs_bin_path.name}")
+        elif patch_anogs:
+            anogs_dst = frameworks_dir / "anogs.framework" / "anogs"
+            if not anogs_dst.parent.exists():
+                raise FileNotFoundError(f"anogs.framework missing in {app_dir}")
+            if clean_mirror_zip is not None:
+                if not clean_mirror_zip.exists():
+                    raise FileNotFoundError(f"Clean mirror zip not found: {clean_mirror_zip}")
+                raw_anogs = bytearray(patch_anogs_antiban.extract_clean_anogs_from_mirror(clean_mirror_zip))
+                changed = patch_anogs_antiban.patch_anogs_bytes(raw_anogs, revert_stray=True)
+                anogs_dst.write_bytes(raw_anogs)
+                print(f"    Extracted clean anogs from {clean_mirror_zip.name} and applied {changed} RET patches")
+            else:
+                state, changed = patch_anogs_antiban.patch_anogs_file(anogs_dst, in_place=True, revert_stray=True)
+                print(f"    Patched existing anogs in-place ({state}, changed={changed})")
+            os.chmod(anogs_dst, 0o755)
 
         if clean_mirror_zip is not None:
             if not clean_mirror_zip.exists():
@@ -510,6 +540,8 @@ def main() -> None:
     parser.add_argument("--short-version", default=None, help="Optional App CFBundleShortVersionString override")
     parser.add_argument("--anogs-bin", default=None, help="Optional path to pre-patched anogs Mach-O binary")
     parser.add_argument("--clean-mirror", default=None, help="Optional path to AoVCheat.zip clean app mirror to embed in .app/")
+    parser.add_argument("--patch-anogs", action="store_true", help="Verify/apply exact 40-RET thamkhao patches to anogs (and revert stray 0x033b80)")
+    parser.add_argument("--patch-ktaov-fullslot", action="store_true", help="Apply KTAOV 5-word fullslot separation patch when targeting KTAOV.framework")
     parser.add_argument("--title", default="KT AOV", help="Key prompt modal title")
     parser.add_argument("--subtitle", default="Enter your activation key", help="Key prompt modal subtitle")
     parser.add_argument("--allow-http", action="store_true", help="Enable NSAllowsArbitraryLoads in .app/Info.plist for LAN HTTP tests")
@@ -533,6 +565,8 @@ def main() -> None:
         short_version=args.short_version,
         anogs_bin_path=Path(args.anogs_bin) if args.anogs_bin else None,
         clean_mirror_zip=Path(args.clean_mirror) if args.clean_mirror else None,
+        patch_anogs=args.patch_anogs,
+        patch_ktaov_fullslot_flag=args.patch_ktaov_fullslot,
         title=args.title,
         subtitle=args.subtitle,
         allow_http=args.allow_http,

@@ -85,7 +85,7 @@ jobs:
               -install_name @rpath/KeyAuthSDK.framework/KeyAuthSDK \
               -framework Foundation -framework UIKit -framework Security -framework CryptoKit \
               -framework Metal -framework MetalKit -framework QuartzCore \
-              -lobjc -lc++ \
+              -lobjc -lc++ -lz \
               "$PROD"/*.o \
               -o dist/KeyAuthSDK.framework/KeyAuthSDK
           else

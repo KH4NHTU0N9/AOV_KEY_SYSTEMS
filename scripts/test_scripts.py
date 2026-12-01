@@ -16,6 +16,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import inject_ipa  # noqa: E402
+import patch_anogs_antiban  # noqa: E402
 import patch_ktaov_fullslot  # noqa: E402
 import patch_unity_antiban  # noqa: E402
 
@@ -347,3 +348,96 @@ def test_inject_ipa_help_under_python_runtimes():
         )
         assert res.returncode == 0, f"{py} failed: {res.stderr}"
         assert "--ipa" in res.stdout
+
+
+def _make_synthetic_anogs(size: int = 0x240000) -> bytearray:
+    buf = bytearray(size)
+    struct.pack_into("<8I", buf, 0, patch_anogs_antiban.MH_MAGIC_64, 0x0100000C, 0, 0x6, 1, 72, 0, 0)
+    struct.pack_into("<II", buf, 32, patch_anogs_antiban.LC_SEGMENT_64, 72)
+    buf[40:46] = b"__TEXT"
+    struct.pack_into("<4Q", buf, 56, 0, size, 0, size)
+    struct.pack_into("<I", buf, patch_anogs_antiban.STRAY_LOBBY_HEARTBEAT_OFFSET, patch_anogs_antiban.STRAY_LOBBY_HEARTBEAT_ORIG)
+    for off, orig_word, _ in patch_anogs_antiban.ANOGS_PATCH_SPEC:
+        struct.pack_into("<I", buf, off, orig_word)
+    return buf
+
+
+def test_patch_anogs_antiban_spec_and_stray_revert(tmp_path: Path):
+    anogs_raw = _make_synthetic_anogs()
+    assert patch_anogs_antiban.inspect_anogs(anogs_raw) == ("clean", 0, False)
+
+    # Simulate stray 0x033b80 patch alongside clean or partial binary
+    struct.pack_into("<I", anogs_raw, patch_anogs_antiban.STRAY_LOBBY_HEARTBEAT_OFFSET, patch_anogs_antiban.INSN_RET)
+    assert patch_anogs_antiban.inspect_anogs(anogs_raw) == ("partial", 0, True)
+
+    anogs_file = tmp_path / "anogs"
+    anogs_file.write_bytes(anogs_raw)
+    state, changed = patch_anogs_antiban.patch_anogs_file(anogs_file, in_place=True, revert_stray=True)
+    assert state == "patched"
+    assert changed == 41  # 40 RET patches + 1 stray revert at 0x033b80
+
+    final_bytes = anogs_file.read_bytes()
+    assert patch_anogs_antiban.inspect_anogs(final_bytes) == ("patched", 40, False)
+    assert struct.unpack_from("<I", final_bytes, patch_anogs_antiban.STRAY_LOBBY_HEARTBEAT_OFFSET)[0] == patch_anogs_antiban.STRAY_LOBBY_HEARTBEAT_ORIG
+
+    # Idempotent re-run
+    state2, changed2 = patch_anogs_antiban.patch_anogs_file(anogs_file, in_place=True, revert_stray=True)
+    assert state2 == "already_patched"
+    assert changed2 == 0
+
+
+def test_build_ipa_with_patch_anogs_and_ktaov_fullslot(tmp_path: Path, monkeypatch):
+    stage_in = tmp_path / "stage_in"
+    app_root = stage_in / "Payload" / "kgvn.app"
+    (app_root / "Frameworks" / "KTAOV.framework").mkdir(parents=True)
+    (app_root / "Frameworks" / "anogs.framework").mkdir(parents=True)
+    app_root.joinpath("Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "kgvn", "CFBundleIdentifier": "com.ktaov.aovx"}))
+    (app_root / "kgvn").write_bytes(_make_macho64_with_rpaths(rpaths=["@executable_path/Frameworks"]))
+
+    ktaov_buf = bytearray(0x2440000)
+    ktaov_macho = _make_macho64_with_rpaths(rpaths=["@executable_path/Frameworks"])
+    ktaov_buf[: len(ktaov_macho)] = ktaov_macho
+    for off, orig_insn, _, _ in patch_ktaov_fullslot.PATCH_SPEC:
+        struct.pack_into("<I", ktaov_buf, off, orig_insn)
+    (app_root / "Frameworks" / "KTAOV.framework" / "KTAOV").write_bytes(ktaov_buf)
+
+    clean_anogs = bytes(_make_synthetic_anogs())
+    (app_root / "Frameworks" / "anogs.framework" / "anogs").write_bytes(b"OLD_BAD_ANOGS")
+
+    mirror_zip = tmp_path / "AoVCheat.zip"
+    with zipfile.ZipFile(mirror_zip, "w") as mz:
+        mz.writestr("kgvn.app/Frameworks/anogs.framework/anogs", clean_anogs)
+
+    import hashlib
+    expected_sha = hashlib.sha256(clean_anogs).hexdigest()
+    monkeypatch.setattr(patch_anogs_antiban, "CLEAN_ANOGS_SHA256", expected_sha)
+
+    ipa_in = tmp_path / "in.ipa"
+    inject_ipa._write_zip_preserving_attrs(stage_in, ipa_in)
+
+    fw_in = tmp_path / "KeyAuthSDK.framework"
+    fw_in.mkdir()
+    (fw_in / "KeyAuthSDK").write_bytes(_make_macho64_with_rpaths())
+    (fw_in / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.ktaov.KeyAuthSDK"}))
+
+    ipa_out = tmp_path / "out.ipa"
+    inject_ipa.build_ipa(
+        ipa_path=ipa_in,
+        framework_path=fw_in,
+        server_url="https://auth.example.com/",
+        public_key="PUBKEY",
+        out_path=ipa_out,
+        target_mode="ktaov",
+        clean_mirror_zip=mirror_zip,
+        patch_anogs=True,
+        patch_ktaov_fullslot_flag=True,
+        sign=False,
+    )
+
+    with zipfile.ZipFile(ipa_out, "r") as zf:
+        out_anogs = zf.read("Payload/kgvn.app/Frameworks/anogs.framework/anogs")
+        assert patch_anogs_antiban.inspect_anogs(out_anogs) == ("patched", 40, False)
+        out_ktaov = zf.read("Payload/kgvn.app/Frameworks/KTAOV.framework/KTAOV")
+        for off, _, new_insn, _ in patch_ktaov_fullslot.PATCH_SPEC:
+            assert struct.unpack_from("<I", out_ktaov, off)[0] == new_insn
+

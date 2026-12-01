@@ -1,0 +1,183 @@
+// ios-sdk/Sources/KeyAuthBridge/fishhook.c
+// Derived from Facebook fishhook (BSD-3-Clause), hardened for non-jailbroken iOS __DATA_CONST safety.
+#include "fishhook.h"
+
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <mach/mach.h>
+#include <mach/vm_map.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef __LP64__
+typedef struct mach_header_64 kt_mach_header_t;
+typedef struct segment_command_64 kt_segment_command_t;
+typedef struct section_64 kt_section_t;
+typedef struct nlist_64 kt_nlist_t;
+#define KT_LC_SEGMENT LC_SEGMENT_64
+#else
+typedef struct mach_header kt_mach_header_t;
+typedef struct segment_command kt_segment_command_t;
+typedef struct section kt_section_t;
+typedef struct nlist kt_nlist_t;
+#define KT_LC_SEGMENT LC_SEGMENT
+#endif
+
+struct kt_rebindings_entry {
+    struct kt_rebinding *rebindings;
+    size_t rebindings_nel;
+    struct kt_rebindings_entry *next;
+};
+
+static struct kt_rebindings_entry *_kt_rebindings_head = NULL;
+
+static int prepend_rebindings(struct kt_rebindings_entry **head,
+                              struct kt_rebinding rebindings[],
+                              size_t nel) {
+    struct kt_rebindings_entry *new_entry = (struct kt_rebindings_entry *)malloc(sizeof(struct kt_rebindings_entry));
+    if (!new_entry) return -1;
+    new_entry->rebindings = (struct kt_rebinding *)malloc(sizeof(struct kt_rebinding) * nel);
+    if (!new_entry->rebindings) {
+        free(new_entry);
+        return -1;
+    }
+    memcpy(new_entry->rebindings, rebindings, sizeof(struct kt_rebinding) * nel);
+    new_entry->rebindings_nel = nel;
+    new_entry->next = *head;
+    *head = new_entry;
+    return 0;
+}
+
+static void perform_rebinding_with_section(struct kt_rebindings_entry *rebindings,
+                                           kt_section_t *section,
+                                           intptr_t slide,
+                                           kt_nlist_t *symtab,
+                                           char *strtab,
+                                           uint32_t *indirect_symtab) {
+    uint32_t *indirect_symbol_indices = indirect_symtab + section->reserved1;
+    void **indirect_symbol_bindings = (void **)((uintptr_t)slide + section->addr);
+    vm_prot_t orig_prot = VM_PROT_READ | VM_PROT_WRITE;
+    bool changed_prot = false;
+
+    for (uint32_t i = 0; i < section->size / sizeof(void *); i++) {
+        uint32_t symtab_index = indirect_symbol_indices[i];
+        if (symtab_index == INDIRECT_SYMBOL_ABS || symtab_index == INDIRECT_SYMBOL_LOCAL ||
+            symtab_index == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) {
+            continue;
+        }
+        uint32_t strtab_offset = symtab[symtab_index].n_un.n_strx;
+        char *symbol_name = strtab + strtab_offset;
+        if (symbol_name[0] == '\0' || symbol_name[1] == '\0') {
+            continue;
+        }
+        for (struct kt_rebindings_entry *cur = rebindings; cur != NULL; cur = cur->next) {
+            for (size_t j = 0; j < cur->rebindings_nel; j++) {
+                if (strcmp(&symbol_name[1], cur->rebindings[j].name) != 0) {
+                    continue;
+                }
+                if (cur->rebindings[j].replaced != NULL &&
+                    *(cur->rebindings[j].replaced) == NULL &&
+                    indirect_symbol_bindings[i] != cur->rebindings[j].replacement) {
+                    *(cur->rebindings[j].replaced) = indirect_symbol_bindings[i];
+                }
+                if (!changed_prot) {
+                    kern_return_t kr = vm_protect(
+                        mach_task_self(),
+                        (vm_address_t)indirect_symbol_bindings,
+                        (vm_size_t)section->size,
+                        0,
+                        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY
+                    );
+                    if (kr != KERN_SUCCESS) {
+                        // Skip read-only __DATA_CONST / __AUTH_CONST on jailed iOS safely
+                        return;
+                    }
+                    changed_prot = true;
+                }
+                indirect_symbol_bindings[i] = cur->rebindings[j].replacement;
+                goto next_slot;
+            }
+        }
+    next_slot:;
+    }
+    (void)orig_prot;
+}
+
+static void rebind_symbols_for_image(struct kt_rebindings_entry *rebindings,
+                                     const struct mach_header *header,
+                                     intptr_t slide) {
+    Dl_info info;
+    if (dladdr(header, &info) == 0) {
+        return;
+    }
+
+    kt_segment_command_t *cur_seg_cmd = NULL;
+    kt_segment_command_t *linkedit_segment = NULL;
+    struct symtab_command *symtab_cmd = NULL;
+    struct dysymtab_command *dysymtab_cmd = NULL;
+
+    uintptr_t cur = (uintptr_t)header + sizeof(kt_mach_header_t);
+    const kt_mach_header_t *mh = (const kt_mach_header_t *)header;
+    for (uint32_t i = 0; i < mh->ncmds; i++, cur += cur_seg_cmd->cmdsize) {
+        cur_seg_cmd = (kt_segment_command_t *)cur;
+        if (cur_seg_cmd->cmd == KT_LC_SEGMENT) {
+            if (strcmp(cur_seg_cmd->segname, SEG_LINKEDIT) == 0) {
+                linkedit_segment = cur_seg_cmd;
+            }
+        } else if (cur_seg_cmd->cmd == LC_SYMTAB) {
+            symtab_cmd = (struct symtab_command *)cur_seg_cmd;
+        } else if (cur_seg_cmd->cmd == LC_DYSYMTAB) {
+            dysymtab_cmd = (struct dysymtab_command *)cur_seg_cmd;
+        }
+    }
+
+    if (!symtab_cmd || !dysymtab_cmd || !linkedit_segment || !dysymtab_cmd->nindirectsyms) {
+        return;
+    }
+
+    uintptr_t linkedit_base = (uintptr_t)slide + linkedit_segment->vmaddr - linkedit_segment->fileoff;
+    kt_nlist_t *symtab = (kt_nlist_t *)(linkedit_base + symtab_cmd->symoff);
+    char *strtab = (char *)(linkedit_base + symtab_cmd->stroff);
+    uint32_t *indirect_symtab = (uint32_t *)(linkedit_base + dysymtab_cmd->indirectsymoff);
+
+    cur = (uintptr_t)header + sizeof(kt_mach_header_t);
+    for (uint32_t i = 0; i < mh->ncmds; i++, cur += cur_seg_cmd->cmdsize) {
+        cur_seg_cmd = (kt_segment_command_t *)cur;
+        if (cur_seg_cmd->cmd != KT_LC_SEGMENT) {
+            continue;
+        }
+        // On non-jailbroken iOS, only mutate __DATA (anogs __got and __la_symbol_ptr live in __DATA)
+        if (strcmp(cur_seg_cmd->segname, SEG_DATA) != 0) {
+            continue;
+        }
+        for (uint32_t j = 0; j < cur_seg_cmd->nsects; j++) {
+            kt_section_t *sect = (kt_section_t *)(cur + sizeof(kt_segment_command_t)) + j;
+            uint8_t stype = (uint8_t)(sect->flags & SECTION_TYPE);
+            if (stype == S_LAZY_SYMBOL_POINTERS || stype == S_NON_LAZY_SYMBOL_POINTERS) {
+                perform_rebinding_with_section(rebindings, sect, slide, symtab, strtab, indirect_symtab);
+            }
+        }
+    }
+}
+
+static void _kt_rebind_callback(const struct mach_header *header, intptr_t slide) {
+    rebind_symbols_for_image(_kt_rebindings_head, header, slide);
+}
+
+int kt_rebind_symbols(struct kt_rebinding rebindings[], size_t rebindings_nel) {
+    int retval = prepend_rebindings(&_kt_rebindings_head, rebindings, rebindings_nel);
+    if (retval < 0) return retval;
+
+    if (!_kt_rebindings_head->next) {
+        _dyld_register_func_for_add_image(_kt_rebind_callback);
+    } else {
+        uint32_t c = _dyld_image_count();
+        for (uint32_t i = 0; i < c; i++) {
+            _kt_rebind_callback(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));
+        }
+    }
+    return 0;
+}

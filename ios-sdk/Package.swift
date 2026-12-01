@@ -32,9 +32,12 @@ let package = Package(
         .target(
             name: "KeyAuthBridge",
             dependencies: ["KeyAuthSDK", "KTImGuiOverlay"],
-            publicHeadersPath: "include"
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedLibrary("z"),
+            ]
         ),
-        .testTarget(name: "KeyAuthSDKTests", dependencies: ["KeyAuthSDK"])
+        .testTarget(name: "KeyAuthSDKTests", dependencies: ["KeyAuthSDK", "KeyAuthBridge"])
     ],
     cxxLanguageStandard: .cxx17
 )

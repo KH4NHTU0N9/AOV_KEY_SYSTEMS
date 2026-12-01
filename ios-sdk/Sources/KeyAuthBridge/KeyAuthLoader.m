@@ -1,11 +1,13 @@
 // ios-sdk/Sources/KeyAuthBridge/KeyAuthLoader.m
 #import "KeyAuthBridge.h"
+#import "KTCleanMirror.h"
 #import <objc/message.h>
 #if __has_include(<UIKit/UIKit.h>)
 #import <UIKit/UIKit.h>
 #endif
 
 static void KTTriggerInstallHook(void) {
+    KTCleanMirrorInstall();
     Class gateClass = NSClassFromString(@"KeyAuthGate");
     SEL installSel = NSSelectorFromString(@"installHook");
     if (gateClass && [gateClass respondsToSelector:installSel]) {

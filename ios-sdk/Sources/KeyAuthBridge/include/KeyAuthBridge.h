@@ -1,5 +1,6 @@
 // ios-sdk/Sources/KeyAuthBridge/include/KeyAuthBridge.h
 #import <Foundation/Foundation.h>
+#import "KTCleanMirror.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
