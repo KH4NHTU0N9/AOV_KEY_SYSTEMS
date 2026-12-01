@@ -526,6 +526,10 @@ enum TDMenuThemeStyler {
 
     private static func syncFullSlotRowOnly(in menuVC: UIViewController) {
         guard menuVC.isViewLoaded, let panel = optionalView(menuVC, key: "panel") else { return }
+        if let dash = panel.viewWithTag(KTDashboardView.viewTag) as? KTDashboardView {
+            dash.syncLiveState()
+            return
+        }
         if let row = findView(in: panel, accessibilityIdentifier: fullSlotTileID) as? KTOptionRow {
             row.syncState(isFullSlotEnabled())
         }
@@ -573,85 +577,83 @@ enum TDMenuThemeStyler {
 
         let panel = optionalView(menuVC, key: "panel")
         if let panel {
-            panel.backgroundColor = panelBg
-            panel.layer.cornerRadius = max(panel.layer.cornerRadius, 20)
+            resizePanelForDashboard(panel, in: menuVC.view)
+            panel.backgroundColor = KTDashTheme.shellBg
+            panel.layer.cornerRadius = 20
             panel.layer.borderWidth = 1.25
             panel.layer.borderColor = cyanAccent.withAlphaComponent(0.55).cgColor
             panel.layer.shadowColor = UIColor.black.cgColor
-            panel.layer.shadowRadius = 22.0
-            panel.layer.shadowOpacity = 0.55
+            panel.layer.shadowRadius = 24.0
+            panel.layer.shadowOpacity = 0.58
             panel.layer.shadowOffset = CGSize(width: 0, height: 10)
-            installTopGlow(in: panel)
-            rethemeSubtree(panel, insidePanel: true)
-            installEquipmentEnhancements(in: panel, menuVC: menuVC)
-            installModSkinEnhancements(in: panel, menuVC: menuVC)
+
+            for key in ["navScroll", "scroll", "headerRule", "sidebarRule", "heading", "statusLabel", "fpsLabel", "closeButton", "captureButton", "fpsControl"] {
+                if let v = optionalView(menuVC, key: key) {
+                    v.isHidden = true
+                    if key == "scroll" || key == "navScroll" {
+                        v.isUserInteractionEnabled = false
+                    }
+                }
+            }
+            if let oldGlow = panel.subviews.first(where: { $0.accessibilityIdentifier == topGlowID }) {
+                oldGlow.removeFromSuperview()
+            }
+
+            let dash: KTDashboardView
+            if let existing = panel.viewWithTag(KTDashboardView.viewTag) as? KTDashboardView {
+                dash = existing
+            } else {
+                dash = KTDashboardView(frame: panel.bounds)
+                panel.addSubview(dash)
+            }
+            if dash.frame != panel.bounds {
+                dash.frame = panel.bounds
+            }
+            panel.bringSubviewToFront(dash)
+            dash.rebuildFromMenu(menuVC)
         }
 
-        if let navScroll = optionalView(menuVC, key: "navScroll") {
-            navScroll.backgroundColor = sidebarBg
-            navScroll.layer.cornerRadius = 14
-            navScroll.layer.borderWidth = 0.9
-            navScroll.layer.borderColor = borderStroke.withAlphaComponent(0.70).cgColor
+        if let pickerCard = optionalView(menuVC, key: "pickerCard") {
+            pickerCard.backgroundColor = panelBg
+            pickerCard.layer.cornerRadius = 18
+            pickerCard.layer.borderWidth = 1.2
+            pickerCard.layer.borderColor = cyanAccent.withAlphaComponent(0.55).cgColor
+            rethemeSubtree(pickerCard, insidePanel: true)
         }
-        if let scroll = optionalView(menuVC, key: "scroll") {
-            scroll.backgroundColor = .clear
-        }
-        if let pageContent = optionalView(menuVC, key: "pageContent") {
-            pageContent.backgroundColor = .clear
-        }
-        if let headerRule = optionalView(menuVC, key: "headerRule") {
-            headerRule.backgroundColor = ruleStroke
-        }
-        if let sidebarRule = optionalView(menuVC, key: "sidebarRule") {
-            sidebarRule.backgroundColor = ruleStroke
-        }
-        if let heading = optionalView(menuVC, key: "heading") as? UILabel {
-            heading.textColor = primaryText
-        }
-        if let statusLabel = optionalView(menuVC, key: "statusLabel") as? UILabel {
-            statusLabel.textColor = cyanAccent
-        }
-        if let fpsLabel = optionalView(menuVC, key: "fpsLabel") as? UILabel {
-            fpsLabel.textColor = secondaryText
-        }
-        if let closeBtn = optionalView(menuVC, key: "closeButton") as? UIButton {
-            closeBtn.backgroundColor = UIColor(red: 0.19, green: 0.08, blue: 0.15, alpha: 0.96)
-            closeBtn.layer.cornerRadius = max(closeBtn.layer.cornerRadius, 10)
-            closeBtn.layer.borderWidth = 1.0
-            closeBtn.layer.borderColor = UIColor(red: 0.98, green: 0.40, blue: 0.52, alpha: 0.65).cgColor
-            closeBtn.tintColor = UIColor(red: 1.0, green: 0.60, blue: 0.68, alpha: 1.0)
-        }
-        if let captureBtn = optionalView(menuVC, key: "captureButton") as? UIButton {
-            captureBtn.backgroundColor = UIColor(red: 0.055, green: 0.130, blue: 0.255, alpha: 0.96)
-            captureBtn.layer.cornerRadius = max(captureBtn.layer.cornerRadius, 10)
-            captureBtn.layer.borderWidth = 1.0
-            captureBtn.layer.borderColor = cyanAccent.withAlphaComponent(0.60).cgColor
-            captureBtn.tintColor = cyanAccent
-        }
-        if let fpsControl = optionalView(menuVC, key: "fpsControl") as? UISegmentedControl {
-            fpsControl.selectedSegmentTintColor = indigoAccent
-            fpsControl.backgroundColor = sidebarBg
-            fpsControl.layer.cornerRadius = 9
-            fpsControl.layer.borderWidth = 1.0
-            fpsControl.layer.borderColor = borderStroke.withAlphaComponent(0.85).cgColor
-            fpsControl.setTitleTextAttributes([.foregroundColor: UIColor.white], for: .selected)
-            fpsControl.setTitleTextAttributes([.foregroundColor: secondaryText], for: .normal)
-        }
+
         if let bubble = optionalView(menuVC, key: "bubble") {
             styleBubble(bubble, accent: cyanAccent)
         }
         if let aimBubble = optionalView(menuVC, key: "aimBubble") {
             styleBubble(aimBubble, accent: indigoAccent)
         }
-        if let tabs = optionalArray(menuVC, key: "tabs") {
-            for item in tabs {
-                if let btn = item as? UIButton {
-                    styleNavButton(btn, updateTextAndTint: true)
-                } else if let v = item as? UIView {
-                    rethemeSubtree(v, insidePanel: false)
-                }
-            }
+    }
+
+    private static func resizePanelForDashboard(_ panel: UIView, in rootView: UIView) {
+        let rootB = rootView.bounds
+        guard rootB.width > 120, rootB.height > 120 else { return }
+        let safe = rootView.safeAreaInsets
+        let availW = max(300, rootB.width - safe.left - safe.right - 16)
+        let availH = max(260, rootB.height - safe.top - safe.bottom - 14)
+
+        let targetW = min(availW, max(availW * 0.84, min(availW, 680)))
+        let clampedW = min(targetW, 740)
+        let targetH = min(availH, max(availH * 0.88, min(availH, 480)))
+        let clampedH = min(targetH, 520)
+
+        let prevCenter = panel.center
+        if abs(panel.bounds.width - clampedW) > 1.0 || abs(panel.bounds.height - clampedH) > 1.0 {
+            panel.bounds = CGRect(x: 0, y: 0, width: floor(clampedW), height: floor(clampedH))
         }
+        let halfW = panel.bounds.width * 0.5
+        let halfH = panel.bounds.height * 0.5
+        let minX = safe.left + 6 + halfW
+        let maxX = max(minX, rootB.width - safe.right - 6 - halfW)
+        let minY = safe.top + 6 + halfH
+        let maxY = max(minY, rootB.height - safe.bottom - 6 - halfH)
+        let cx = prevCenter == .zero ? rootB.midX : prevCenter.x
+        let cy = prevCenter == .zero ? rootB.midY : prevCenter.y
+        panel.center = CGPoint(x: min(maxX, max(minX, cx)), y: min(maxY, max(minY, cy)))
     }
 
     private static func installTopGlow(in panel: UIView) {
@@ -1253,13 +1255,13 @@ enum TDMenuThemeStyler {
         return nil
     }
 
-    private static func optionalView(_ obj: NSObject, key: String) -> UIView? {
+    static func optionalView(_ obj: NSObject, key: String) -> UIView? {
         let sel = NSSelectorFromString(key)
         guard obj.responds(to: sel) else { return nil }
         return obj.value(forKey: key) as? UIView
     }
 
-    private static func optionalArray(_ obj: NSObject, key: String) -> [Any]? {
+    static func optionalArray(_ obj: NSObject, key: String) -> [Any]? {
         let sel = NSSelectorFromString(key)
         guard obj.responds(to: sel) else { return nil }
         return obj.value(forKey: key) as? [Any]

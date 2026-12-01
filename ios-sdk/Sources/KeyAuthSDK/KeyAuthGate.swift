@@ -5,6 +5,13 @@ import ObjectiveC
 import UIKit
 #endif
 
+public struct LicenseSessionSnapshot {
+    public let key: String
+    public let deviceID: String
+    public let expiresAt: TimeInterval
+    public let issuedAt: TimeInterval
+}
+
 /// Runtime gate supporting both legacy MenuLoad swizzling and standalone KTImGuiOverlay boot.
 @objc(KeyAuthGate)
 public final class KeyAuthGate: NSObject {
@@ -19,6 +26,29 @@ public final class KeyAuthGate: NSObject {
     private static weak var pendingMenuLoad: NSObject?
     private static var activeClient: LicenseClient?
     private static var activePayload: LicensePayload?
+
+    /// Returns the currently active verified license snapshot, falling back to Keychain cache if available.
+    public static func currentLicenseSnapshot() -> LicenseSessionSnapshot? {
+        if let p = activePayload {
+            return LicenseSessionSnapshot(
+                key: p.key,
+                deviceID: p.device_id,
+                expiresAt: p.expires_at,
+                issuedAt: p.issued_at
+            )
+        }
+        let devID = KeychainStore.getOrCreateDeviceID()
+        let savedKey = KeychainStore.savedLicenseKey() ?? ""
+        if savedKey.isEmpty && devID.isEmpty {
+            return nil
+        }
+        return LicenseSessionSnapshot(
+            key: savedKey,
+            deviceID: devID,
+            expiresAt: 0,
+            issuedAt: 0
+        )
+    }
     #if canImport(UIKit)
     @MainActor private static var overlayBridgeHandler: ((UIWindow, LicensePayload, URL, String, String?) -> Void)?
 
