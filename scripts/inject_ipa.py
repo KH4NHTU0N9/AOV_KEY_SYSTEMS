@@ -249,14 +249,21 @@ def configure_app_plist(
     bundle_id: str | None,
     allow_http: bool = False,
     enable_120hz: bool = False,
+    display_name: str | None = None,
+    short_version: str | None = None,
 ) -> list[Path]:
-    """Update app Info.plist (ATS, 120Hz ProMotion, optional rebrand) and return updated nested frameworks."""
+    """Update app Info.plist (ATS, 120Hz ProMotion, bundle metadata) and return updated nested frameworks."""
     updated_frameworks: list[Path] = []
     app_plist = app_dir / "Info.plist"
     if app_plist.exists():
         data = plistlib.loads(app_plist.read_bytes())
-        if bundle_id and "tumadam" in str(data.get("CFBundleIdentifier", "")).lower():
+        if bundle_id:
             data["CFBundleIdentifier"] = bundle_id
+        if display_name:
+            data["CFBundleDisplayName"] = display_name
+            data["CFBundleName"] = display_name
+        if short_version:
+            data["CFBundleShortVersionString"] = short_version
         data.pop("DecryptedBy", None)
         if allow_http:
             ats = dict(data.get("NSAppTransportSecurity") or {})
@@ -270,7 +277,8 @@ def configure_app_plist(
     rt_plist = rt_fw / "Info.plist"
     if bundle_id and rt_plist.exists():
         rdata = plistlib.loads(rt_plist.read_bytes())
-        if "tumadam" in str(rdata.get("CFBundleIdentifier", "")).lower():
+        rt_id = str(rdata.get("CFBundleIdentifier", "")).lower()
+        if "tumadam" in rt_id or "ktaov" in rt_id:
             rdata["CFBundleIdentifier"] = f"{bundle_id}.embedded.runtime9r53i"
             rt_plist.write_bytes(plistlib.dumps(rdata))
             updated_frameworks.append(rt_fw)
@@ -337,6 +345,10 @@ def build_ipa(
     menu_name: str | None = "KT AOV",
     github_url: str | None = "https://github.com/KH4NHTU0N9",
     bundle_id: str = "com.ktaov.aovx",
+    display_name: str | None = None,
+    short_version: str | None = None,
+    anogs_bin_path: Path | None = None,
+    clean_mirror_zip: Path | None = None,
     title: str = "KT AOV",
     subtitle: str = "Enter your activation key",
     allow_http: bool = False,
@@ -412,11 +424,30 @@ def build_ipa(
         target_bin.write_bytes(raw_target)
         os.chmod(target_bin, 0o755)
 
+        if anogs_bin_path is not None:
+            if not anogs_bin_path.exists():
+                raise FileNotFoundError(f"anogs binary not found: {anogs_bin_path}")
+            anogs_dst = frameworks_dir / "anogs.framework" / "anogs"
+            if not anogs_dst.parent.exists():
+                raise FileNotFoundError(f"anogs.framework missing in {app_dir}")
+            shutil.copy2(anogs_bin_path, anogs_dst)
+            os.chmod(anogs_dst, 0o755)
+            print(f"    Replaced anogs.framework/anogs from {anogs_bin_path.name}")
+
+        if clean_mirror_zip is not None:
+            if not clean_mirror_zip.exists():
+                raise FileNotFoundError(f"Clean mirror zip not found: {clean_mirror_zip}")
+            mirror_dst = app_dir / "AoVCheat.zip"
+            shutil.copy2(clean_mirror_zip, mirror_dst)
+            print(f"    Embedded clean mirror bundle at {mirror_dst.relative_to(payload_stage)} ({mirror_dst.stat().st_size} bytes)")
+
         extra_signed_fws = configure_app_plist(
             app_dir,
             bundle_id=bundle_id,
             allow_http=allow_http,
             enable_120hz=enable_120hz,
+            display_name=display_name,
+            short_version=short_version,
         )
 
         if sign and sys.platform == "darwin":
@@ -475,6 +506,10 @@ def main() -> None:
     parser.add_argument("--menu-name", default="KT AOV", help="Menu header name (legacy AWSCognito <= 15 ASCII chars)")
     parser.add_argument("--github-url", default="https://github.com/KH4NHTU0N9", help="Single social link URL")
     parser.add_argument("--bundle-id", default="com.ktaov.aovx", help="App CFBundleIdentifier")
+    parser.add_argument("--display-name", default=None, help="Optional App CFBundleDisplayName / CFBundleName override")
+    parser.add_argument("--short-version", default=None, help="Optional App CFBundleShortVersionString override")
+    parser.add_argument("--anogs-bin", default=None, help="Optional path to pre-patched anogs Mach-O binary")
+    parser.add_argument("--clean-mirror", default=None, help="Optional path to AoVCheat.zip clean app mirror to embed in .app/")
     parser.add_argument("--title", default="KT AOV", help="Key prompt modal title")
     parser.add_argument("--subtitle", default="Enter your activation key", help="Key prompt modal subtitle")
     parser.add_argument("--allow-http", action="store_true", help="Enable NSAllowsArbitraryLoads in .app/Info.plist for LAN HTTP tests")
@@ -494,6 +529,10 @@ def main() -> None:
         menu_name=args.menu_name,
         github_url=args.github_url,
         bundle_id=args.bundle_id,
+        display_name=args.display_name,
+        short_version=args.short_version,
+        anogs_bin_path=Path(args.anogs_bin) if args.anogs_bin else None,
+        clean_mirror_zip=Path(args.clean_mirror) if args.clean_mirror else None,
         title=args.title,
         subtitle=args.subtitle,
         allow_http=args.allow_http,

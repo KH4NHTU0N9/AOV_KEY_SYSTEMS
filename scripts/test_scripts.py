@@ -207,6 +207,71 @@ def test_auto_target_prefers_ktaov_leaving_unity_untouched(tmp_path: Path):
         assert b"@rpath/KeyAuthSDK.framework/KeyAuthSDK" in out_ktaov
 
 
+def test_build_ipa_rebrands_and_embeds_anogs_and_mirror(tmp_path: Path):
+    stage_in = tmp_path / "stage_in"
+    app_root = stage_in / "Payload" / "kgvn.app"
+    (app_root / "Frameworks" / "KTAOV.framework").mkdir(parents=True)
+    (app_root / "Frameworks" / "anogs.framework").mkdir(parents=True)
+    (app_root / "Frameworks" / "Runtime9r53i.framework").mkdir(parents=True)
+
+    app_root.joinpath("Info.plist").write_bytes(
+        plistlib.dumps({
+            "CFBundleExecutable": "kgvn",
+            "CFBundleIdentifier": "com.ktaov.aovx",
+            "CFBundleDisplayName": "Aov",
+            "CFBundleShortVersionString": "5.4",
+        })
+    )
+    (app_root / "Frameworks" / "Runtime9r53i.framework" / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleIdentifier": "com.ktaov.aovx.embedded.runtime9r53i"})
+    )
+    main_bin = app_root / "kgvn"
+    main_bin.write_bytes(_make_macho64_with_rpaths(rpaths=["@executable_path/Frameworks"]))
+    main_bin.chmod(0o755)
+    (app_root / "Frameworks" / "KTAOV.framework" / "KTAOV").write_bytes(_make_macho64_with_rpaths(rpaths=["@executable_path/Frameworks"]))
+    (app_root / "Frameworks" / "anogs.framework" / "anogs").write_bytes(b"OLD_ANOGS")
+
+    ipa_in = tmp_path / "in.ipa"
+    inject_ipa._write_zip_preserving_attrs(stage_in, ipa_in)
+
+    fw_in = tmp_path / "KeyAuthSDK.framework"
+    fw_in.mkdir()
+    (fw_in / "KeyAuthSDK").write_bytes(_make_macho64_with_rpaths())
+    (fw_in / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "ios-sdk.KeyAuthSDK"}))
+
+    patched_anogs = tmp_path / "anogs_patched"
+    patched_anogs.write_bytes(b"PATCHED_ANOGS_40RET")
+    mirror_zip = tmp_path / "AoVCheat.zip"
+    mirror_zip.write_bytes(b"PK_CLEAN_MIRROR_STUB")
+
+    ipa_out = tmp_path / "out_thamkhao_style.ipa"
+    inject_ipa.build_ipa(
+        ipa_path=ipa_in,
+        framework_path=fw_in,
+        server_url="https://auth.example.com/",
+        public_key="PUBKEY",
+        out_path=ipa_out,
+        target_mode="ktaov",
+        bundle_id="com.garena.game.kgvn1",
+        display_name="Liên Quân Mobile",
+        short_version="1.64.11789525",
+        anogs_bin_path=patched_anogs,
+        clean_mirror_zip=mirror_zip,
+        sign=False,
+    )
+
+    with zipfile.ZipFile(ipa_out, "r") as zf:
+        app_plist = plistlib.loads(zf.read("Payload/kgvn.app/Info.plist"))
+        assert app_plist["CFBundleIdentifier"] == "com.garena.game.kgvn1"
+        assert app_plist["CFBundleDisplayName"] == "Liên Quân Mobile"
+        assert app_plist["CFBundleName"] == "Liên Quân Mobile"
+        assert app_plist["CFBundleShortVersionString"] == "1.64.11789525"
+        rt_plist = plistlib.loads(zf.read("Payload/kgvn.app/Frameworks/Runtime9r53i.framework/Info.plist"))
+        assert rt_plist["CFBundleIdentifier"] == "com.garena.game.kgvn1.embedded.runtime9r53i"
+        assert zf.read("Payload/kgvn.app/Frameworks/anogs.framework/anogs") == b"PATCHED_ANOGS_40RET"
+        assert zf.read("Payload/kgvn.app/AoVCheat.zip") == b"PK_CLEAN_MIRROR_STUB"
+
+
 def test_patch_ktaov_fullslot_magic_check_and_idempotency(tmp_path: Path):
     # FAT / invalid magic must fail cleanly
     fat_buf = bytearray(0x2440000)
