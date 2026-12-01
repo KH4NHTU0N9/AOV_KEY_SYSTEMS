@@ -56,6 +56,8 @@ jobs:
             -destination 'generic/platform=iOS' \
             -configuration Release \
             -derivedDataPath .derivedData \
+            ENABLE_CODE_COVERAGE=NO \
+            CLANG_COVERAGE_MAPPING=NO \
             CLANG_ENABLE_CODE_COVERAGE=NO \
             SWIFT_ENABLE_CODE_COVERAGE=NO \
             GCC_INSTRUMENT_PROGRAM_FLOW_ARCS=NO \
@@ -67,6 +69,8 @@ jobs:
             -destination 'generic/platform=iOS' \
             -configuration Release \
             -derivedDataPath .derivedData \
+            ENABLE_CODE_COVERAGE=NO \
+            CLANG_COVERAGE_MAPPING=NO \
             CLANG_ENABLE_CODE_COVERAGE=NO \
             SWIFT_ENABLE_CODE_COVERAGE=NO \
             GCC_INSTRUMENT_PROGRAM_FLOW_ARCS=NO \
@@ -104,6 +108,76 @@ jobs:
 
           if [ ! -f dist/KeyAuthSDK.framework/Info.plist ]; then
             python3 -c 'import plistlib; plistlib.dump({"CFBundleDevelopmentRegion":"en","CFBundleExecutable":"KeyAuthSDK","CFBundleIdentifier":"com.ktaov.KeyAuthSDK","CFBundleInfoDictionaryVersion":"6.0","CFBundleName":"KeyAuthSDK","CFBundlePackageType":"FMWK","CFBundleShortVersionString":"1.0","CFBundleVersion":"1","MinimumOSVersion":"14.0"}, open("dist/KeyAuthSDK.framework/Info.plist","wb"))'
+          fi
+
+          if otool -l dist/KeyAuthSDK.framework/KeyAuthSDK | grep -qE "__LLVM_COV|__llvm_prf" || nm -m dist/KeyAuthSDK.framework/KeyAuthSDK | grep -q "InstrProfilingRuntime"; then
+            echo "xcodebuild emitted coverage instrumentation; rebuilding cleanly via xcrun iphoneos..."
+            IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+            BUILD_OBJ="/tmp/direct-build"
+            rm -rf "$BUILD_OBJ" && mkdir -p "$BUILD_OBJ"
+
+            for f in ios-sdk/Sources/KTImGuiOverlay/Vendor/imgui/imgui.cpp \
+                     ios-sdk/Sources/KTImGuiOverlay/Vendor/imgui/imgui_draw.cpp \
+                     ios-sdk/Sources/KTImGuiOverlay/Vendor/imgui/imgui_tables.cpp \
+                     ios-sdk/Sources/KTImGuiOverlay/Vendor/imgui/imgui_widgets.cpp; do
+              xcrun --sdk iphoneos clang++ -arch arm64 -target arm64-apple-ios14.0 -isysroot "$IOS_SDK" \
+                -std=c++17 -Os -fPIC -fvisibility=hidden -DIMGUI_DISABLE_OBSOLETE_FUNCTIONS \
+                -I ios-sdk/Sources/KTImGuiOverlay/Vendor/imgui \
+                -c "$f" -o "$BUILD_OBJ/$(basename "$f" .cpp).o"
+            done
+
+            xcrun --sdk iphoneos clang++ -arch arm64 -target arm64-apple-ios14.0 -isysroot "$IOS_SDK" \
+              -std=c++17 -fobjc-arc -Os -fPIC -fvisibility=hidden -DIMGUI_DISABLE_OBSOLETE_FUNCTIONS \
+              -I ios-sdk/Sources/KTImGuiOverlay/Vendor/imgui \
+              -I ios-sdk/Sources/KTImGuiOverlay/Vendor/imgui/backends \
+              -c ios-sdk/Sources/KTImGuiOverlay/Vendor/imgui/backends/imgui_impl_metal.mm \
+              -o "$BUILD_OBJ/imgui_impl_metal.o"
+
+            for f in ios-sdk/Sources/KTImGuiOverlay/KTGameBridge.mm ios-sdk/Sources/KTImGuiOverlay/KTImGuiOverlay.mm; do
+              xcrun --sdk iphoneos clang++ -arch arm64 -target arm64-apple-ios14.0 -isysroot "$IOS_SDK" \
+                -std=c++17 -fobjc-arc -Os -fPIC -DIMGUI_DISABLE_OBSOLETE_FUNCTIONS \
+                -I ios-sdk/Sources/KTImGuiOverlay/include \
+                -I ios-sdk/Sources/KTImGuiOverlay \
+                -I ios-sdk/Sources/KTImGuiOverlay/Vendor/imgui \
+                -I ios-sdk/Sources/KTImGuiOverlay/Vendor/imgui/backends \
+                -c "$f" -o "$BUILD_OBJ/$(basename "$f" .mm).o"
+            done
+
+            xcrun --sdk iphoneos clang -arch arm64 -target arm64-apple-ios14.0 -isysroot "$IOS_SDK" \
+              -std=c11 -Os -fPIC -fvisibility=hidden \
+              -c ios-sdk/Sources/KeyAuthBridge/fishhook.c \
+              -o "$BUILD_OBJ/fishhook.o"
+
+            xcrun --sdk iphoneos clang++ -arch arm64 -target arm64-apple-ios14.0 -isysroot "$IOS_SDK" \
+              -std=c++17 -fobjc-arc -Os -fPIC \
+              -I ios-sdk/Sources/KeyAuthBridge/include \
+              -I ios-sdk/Sources/KeyAuthBridge \
+              -c ios-sdk/Sources/KeyAuthBridge/KTCleanMirror.mm \
+              -o "$BUILD_OBJ/KTCleanMirror.o"
+
+            xcrun --sdk iphoneos clang -arch arm64 -target arm64-apple-ios14.0 -isysroot "$IOS_SDK" \
+              -fobjc-arc -Os -fPIC \
+              -I ios-sdk/Sources/KeyAuthBridge/include \
+              -I ios-sdk/Sources/KeyAuthBridge \
+              -c ios-sdk/Sources/KeyAuthBridge/KeyAuthLoader.m \
+              -o "$BUILD_OBJ/KeyAuthLoader.o"
+
+            xcrun --sdk iphoneos swiftc \
+              -target arm64-apple-ios14.0 \
+              -sdk "$IOS_SDK" \
+              -O -whole-module-optimization -parse-as-library \
+              -emit-library \
+              -module-name KeyAuthSDK \
+              -framework Foundation -framework UIKit -framework Security -framework CryptoKit \
+              -framework Metal -framework MetalKit -framework QuartzCore -framework CoreGraphics \
+              -lobjc -lc++ -lz \
+              -Xlinker -headerpad_max_install_names \
+              -Xlinker -install_name -Xlinker @rpath/KeyAuthSDK.framework/KeyAuthSDK \
+              -Xlinker -rpath -Xlinker /usr/lib/swift \
+              "$BUILD_OBJ"/*.o \
+              ios-sdk/Sources/KeyAuthSDK/*.swift \
+              -o dist/KeyAuthSDK.framework/KeyAuthSDK
+            rm -rf "$BUILD_OBJ"
           fi
 
           install_name_tool -id @rpath/KeyAuthSDK.framework/KeyAuthSDK dist/KeyAuthSDK.framework/KeyAuthSDK
