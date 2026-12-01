@@ -43,5 +43,16 @@ def get_admin_token() -> str:
 
 
 def trust_proxy_headers() -> bool:
-    """Return True when proxy headers (CF-Connecting-IP / X-Forwarded-For) should be trusted."""
+    """Return True when proxy headers (X-Forwarded-For / optional CF-Connecting-IP) may be evaluated."""
     return os.environ.get("TRUST_PROXY_HEADERS", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def trust_cf_connecting_ip() -> bool:
+    """Return True only when behind Cloudflare and CF-Connecting-IP is explicitly enabled."""
+    return os.environ.get("TRUST_CF_CONNECTING_IP", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def get_trusted_proxy_ips() -> set[str]:
+    """Return set of peer IPs allowed to supply proxy forwarding headers."""
+    raw = os.environ.get("TRUSTED_PROXY_IPS", "127.0.0.1,::1")
+    return {ip.strip() for ip in raw.split(",") if ip.strip()}

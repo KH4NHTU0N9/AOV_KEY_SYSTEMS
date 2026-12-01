@@ -11,10 +11,10 @@ from config import get_db_path
 
 @contextmanager
 def get_conn(immediate: bool = False) -> Iterator[sqlite3.Connection]:
-    """Open a SQLite connection with row dict factory and WAL mode."""
-    conn = sqlite3.connect(get_db_path(), check_same_thread=False)
+    """Open a SQLite connection with row dict factory and busy_timeout."""
+    conn = sqlite3.connect(get_db_path(), timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=10000;")
     if immediate:
         conn.execute("BEGIN IMMEDIATE;")
     try:
@@ -28,8 +28,9 @@ def get_conn(immediate: bool = False) -> Iterator[sqlite3.Connection]:
 
 
 def init_db() -> None:
-    """Create licenses and verify_logs tables if they do not exist."""
+    """Enable WAL mode and create licenses and verify_logs tables if they do not exist."""
     with get_conn() as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS licenses (
@@ -131,18 +132,33 @@ def create_keys(
     return created
 
 
-def list_keys(search: str = "") -> list[dict[str, Any]]:
-    """List license keys, optionally filtered by key or note."""
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def list_keys(search: str = "", limit: int = 200, offset: int = 0) -> list[dict[str, Any]]:
+    """List license keys, optionally filtered by key or note, with escaped LIKE and pagination."""
     now = int(time.time())
+    safe_limit = max(1, min(int(limit), 1000))
+    safe_offset = max(0, int(offset))
     with get_conn() as conn:
-        if search.strip():
-            like = f"%{search.strip()}%"
+        q = search.strip()
+        if q:
+            like = f"%{_escape_like(q)}%"
             rows = conn.execute(
-                "SELECT * FROM licenses WHERE license_key LIKE ? OR note LIKE ? ORDER BY id DESC",
-                (like, like),
+                """
+                SELECT * FROM licenses
+                WHERE license_key LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\'
+                ORDER BY id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (like, like, safe_limit, safe_offset),
             ).fetchall()
         else:
-            rows = conn.execute("SELECT * FROM licenses ORDER BY id DESC").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM licenses ORDER BY id DESC LIMIT ? OFFSET ?",
+                (safe_limit, safe_offset),
+            ).fetchall()
         return [_row_to_dict(r, now) for r in rows]
 
 

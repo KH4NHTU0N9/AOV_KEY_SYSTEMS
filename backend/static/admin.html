@@ -191,7 +191,22 @@
 
   <script>
     const tokenInput = document.getElementById("adminToken");
-    tokenInput.value = localStorage.getItem("keyauth_admin_token") || "";
+    const _tokenStore = { mem: "" };
+    function getStoredToken() {
+      try {
+        localStorage.removeItem("keyauth_admin_token");
+        return sessionStorage.getItem("keyauth_admin_token") || _tokenStore.mem;
+      } catch {
+        return _tokenStore.mem;
+      }
+    }
+    function setStoredToken(val) {
+      _tokenStore.mem = val;
+      try {
+        sessionStorage.setItem("keyauth_admin_token", val);
+      } catch {}
+    }
+    tokenInput.value = getStoredToken();
 
     function toast(msg) {
       const el = document.getElementById("toast");
@@ -236,7 +251,7 @@
     }
 
     function saveTokenAndLoad() {
-      localStorage.setItem("keyauth_admin_token", tokenInput.value.trim());
+      setStoredToken(tokenInput.value.trim());
       loadAll();
     }
 

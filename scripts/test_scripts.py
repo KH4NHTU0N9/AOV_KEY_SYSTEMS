@@ -441,3 +441,131 @@ def test_build_ipa_with_patch_anogs_and_ktaov_fullslot(tmp_path: Path, monkeypat
         for off, _, new_insn, _ in patch_ktaov_fullslot.PATCH_SPEC:
             assert struct.unpack_from("<I", out_ktaov, off)[0] == new_insn
 
+
+def test_extract_zip_rejects_zip_slip_and_escaping_symlinks(tmp_path: Path):
+    import stat
+
+    traversal_zip = tmp_path / "traversal.zip"
+    with zipfile.ZipFile(traversal_zip, "w") as zf:
+        zf.writestr("../escape.txt", b"pwned")
+
+    dest1 = tmp_path / "dest1"
+    with pytest.raises(ValueError, match="Unsafe zip path"):
+        inject_ipa._extract_zip_preserving_attrs(traversal_zip, dest1)
+    assert not (tmp_path / "escape.txt").exists()
+
+    abs_zip = tmp_path / "abs.zip"
+    with zipfile.ZipFile(abs_zip, "w") as zf:
+        zf.writestr("/etc/passwd_probe", b"bad")
+
+    with pytest.raises(ValueError, match="Unsafe zip path"):
+        inject_ipa._extract_zip_preserving_attrs(abs_zip, tmp_path / "dest2")
+
+    symlink_zip = tmp_path / "symlink_escape.zip"
+    with zipfile.ZipFile(symlink_zip, "w") as zf:
+        zi = zipfile.ZipInfo("Payload/badlink")
+        zi.create_system = 3
+        zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(zi, b"../../outside_secret")
+
+    dest3 = tmp_path / "dest3"
+    with pytest.raises(ValueError, match="Unsafe symlink target"):
+        inject_ipa._extract_zip_preserving_attrs(symlink_zip, dest3)
+    assert not (dest3 / "Payload" / "badlink").exists()
+
+
+def test_inject_load_dylib_validates_macho_cmd_bounds():
+    # sizeofcmds extends past end of file
+    bad_sizeofcmds = bytearray(64)
+    struct.pack_into("<8I", bad_sizeofcmds, 0, inject_ipa.MH_MAGIC_64, 0x0100000C, 0, 0x6, 1, 4096, 0, 0)
+    with pytest.raises(ValueError, match="extend beyond file size"):
+        inject_ipa.inject_load_dylib(bad_sizeofcmds, "@rpath/Test.framework/Test")
+
+    # cmdsize < 8 (would infinite-loop without check)
+    bad_cmdsize_zero = bytearray(128)
+    struct.pack_into("<8I", bad_cmdsize_zero, 0, inject_ipa.MH_MAGIC_64, 0x0100000C, 0, 0x6, 1, 32, 0, 0)
+    struct.pack_into("<II", bad_cmdsize_zero, 32, inject_ipa.LC_RPATH, 0)
+    with pytest.raises(ValueError, match="Invalid Mach-O load command size"):
+        inject_ipa.inject_load_dylib(bad_cmdsize_zero, "@rpath/Test.framework/Test")
+
+    # pos + cmdsize exceeds 32 + sizeofcmds
+    bad_cmd_overflow = bytearray(128)
+    struct.pack_into("<8I", bad_cmd_overflow, 0, inject_ipa.MH_MAGIC_64, 0x0100000C, 0, 0x6, 1, 24, 0, 0)
+    struct.pack_into("<II", bad_cmd_overflow, 32, inject_ipa.LC_RPATH, 48)
+    with pytest.raises(ValueError, match="Invalid Mach-O load command size"):
+        inject_ipa.inject_load_dylib(bad_cmd_overflow, "@rpath/Test.framework/Test")
+
+
+def test_build_ipa_replaces_existing_keyauth_framework_in_place_and_keeps_metadata(tmp_path: Path):
+    old_dylib = "@executable_path/Frameworks/Utility6ynn9.framework/Utility6ynn9"
+    new_dylib = "@executable_path/Frameworks/KeyAuthSDK.framework/KeyAuthSDK"
+
+    main_macho = _make_macho64_with_rpaths()
+    inject_ipa.inject_load_dylib(main_macho, old_dylib)
+    unity_macho = _make_macho64_with_rpaths()
+    inject_ipa.inject_load_dylib(unity_macho, old_dylib)
+
+    ipa_in = tmp_path / "ref.ipa"
+    with zipfile.ZipFile(ipa_in, "w") as zf:
+        zf.writestr(
+            "Payload/kgvn.app/Info.plist",
+            plistlib.dumps(
+                {
+                    "CFBundleExecutable": "kgvn",
+                    "CFBundleIdentifier": "com.garena.game.kgvn1",
+                    "CFBundleDisplayName": "Liên Quân Mobile",
+                    "CFBundleName": "Liên Quân Mobile",
+                    "CFBundleShortVersionString": "1.64.11789525",
+                    "DecryptedBy": "test",
+                }
+            ),
+        )
+        zf.writestr("Payload/kgvn.app/kgvn", bytes(main_macho))
+        zf.writestr("Payload/kgvn.app/Frameworks/UnityFramework.framework/UnityFramework", bytes(unity_macho))
+        zf.writestr("Payload/kgvn.app/Frameworks/Utility6ynn9.framework/Utility6ynn9", bytes(_make_macho64_with_rpaths()))
+        zf.writestr("Payload/kgvn.app/Frameworks/Utility6ynn9.framework/Info.plist", b"<plist/>")
+
+    fw_in = tmp_path / "KeyAuthSDK.framework"
+    fw_in.mkdir()
+    (fw_in / "KeyAuthSDK").write_bytes(_make_macho64_with_rpaths())
+    (fw_in / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.ktaov.KeyAuthSDK"}))
+
+    ipa_out = tmp_path / "out_ref.ipa"
+    inject_ipa.build_ipa(
+        ipa_path=ipa_in,
+        framework_path=fw_in,
+        server_url="https://auth.example.com",
+        public_key="PUBKEY",
+        get_key_url="https://auth.example.com:8443",
+        out_path=ipa_out,
+        replace_framework="Utility6ynn9",
+        enable_overlay=False,
+        keep_metadata=True,
+        sign=False,
+    )
+
+    with zipfile.ZipFile(ipa_out, "r") as zf:
+        names = set(zf.namelist())
+        assert not any("Utility6ynn9" in n for n in names)
+        assert "Payload/kgvn.app/Frameworks/KeyAuthSDK.framework/KeyAuthSDK" in names
+
+        app_plist = plistlib.loads(zf.read("Payload/kgvn.app/Info.plist"))
+        assert app_plist["CFBundleIdentifier"] == "com.garena.game.kgvn1"
+        assert app_plist["CFBundleDisplayName"] == "Liên Quân Mobile"
+        assert app_plist["CFBundleShortVersionString"] == "1.64.11789525"
+        assert "DecryptedBy" not in app_plist
+
+        ka_plist = plistlib.loads(zf.read("Payload/kgvn.app/Frameworks/KeyAuthSDK.framework/Info.plist"))
+        assert ka_plist["KeyAuthEnableOverlay"] is False
+        assert ka_plist["KeyAuthGetKeyURL"] == "https://auth.example.com:8443"
+
+        out_main = zf.read("Payload/kgvn.app/kgvn")
+        out_unity = zf.read("Payload/kgvn.app/Frameworks/UnityFramework.framework/UnityFramework")
+        assert len(out_main) == len(main_macho)
+        assert len(out_unity) == len(unity_macho)
+        assert new_dylib.encode("utf-8") in out_main
+        assert new_dylib.encode("utf-8") in out_unity
+        assert b"Utility6ynn9" not in out_main
+        assert b"Utility6ynn9" not in out_unity
+
+

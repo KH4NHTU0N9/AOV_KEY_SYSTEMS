@@ -49,12 +49,18 @@ jobs:
       - name: Build KeyAuthSDK for iOS (arm64)
         run: |
           cd ios-sdk
+          rm -rf .derivedData
           xcodebuild -list || true
           xcodebuild build \
             -scheme KeyAuthSDK \
             -destination 'generic/platform=iOS' \
             -configuration Release \
             -derivedDataPath .derivedData \
+            -enableCodeCoverage NO \
+            CLANG_ENABLE_CODE_COVERAGE=NO \
+            SWIFT_ENABLE_CODE_COVERAGE=NO \
+            GCC_INSTRUMENT_PROGRAM_FLOW_ARCS=NO \
+            GCC_GENERATE_TEST_COVERAGE_FILES=NO \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO || (xcodebuild -list && xcodebuild build \
@@ -62,6 +68,11 @@ jobs:
             -destination 'generic/platform=iOS' \
             -configuration Release \
             -derivedDataPath .derivedData \
+            -enableCodeCoverage NO \
+            CLANG_ENABLE_CODE_COVERAGE=NO \
+            SWIFT_ENABLE_CODE_COVERAGE=NO \
+            GCC_INSTRUMENT_PROGRAM_FLOW_ARCS=NO \
+            GCC_GENERATE_TEST_COVERAGE_FILES=NO \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO)
@@ -100,6 +111,14 @@ jobs:
           install_name_tool -id @rpath/KeyAuthSDK.framework/KeyAuthSDK dist/KeyAuthSDK.framework/KeyAuthSDK
           codesign -f -s - dist/KeyAuthSDK.framework
           codesign -v --strict dist/KeyAuthSDK.framework
+          if otool -l dist/KeyAuthSDK.framework/KeyAuthSDK | grep -qE "__LLVM_COV|__llvm_prf"; then
+            echo "ERROR: KeyAuthSDK.framework contains LLVM coverage instrumentation!"
+            exit 1
+          fi
+          if nm -m dist/KeyAuthSDK.framework/KeyAuthSDK | grep -q "InstrProfilingRuntime"; then
+            echo "ERROR: KeyAuthSDK.framework links InstrProfilingRuntime!"
+            exit 1
+          fi
           file dist/KeyAuthSDK.framework/KeyAuthSDK
           otool -L dist/KeyAuthSDK.framework/KeyAuthSDK
           nm -gU dist/KeyAuthSDK.framework/KeyAuthSDK | grep -E "KeyAuthGate|KeyAuthLoader|KTImGuiOverlay"

@@ -25,6 +25,7 @@ private struct VerifyAPIResponse: Decodable {
 public enum LicenseError: Error, LocalizedError, Equatable {
     case invalidConfiguration
     case networkError(String)
+    case rateLimited(String)
     case serverRejected(String)
     case invalidSignature
     case keyMismatch
@@ -36,6 +37,7 @@ public enum LicenseError: Error, LocalizedError, Equatable {
         switch self {
         case .invalidConfiguration: return "Invalid server URL or Ed25519 public key."
         case .networkError(let msg): return "Network error: \(msg)"
+        case .rateLimited(let msg): return msg
         case .serverRejected(let msg): return msg
         case .invalidSignature: return "Response signature verification failed."
         case .keyMismatch: return "License key in signed payload does not match."
@@ -184,6 +186,12 @@ public final class LicenseClient {
             }
             if statusCode == 422 {
                 DispatchQueue.main.async { completion(.failure(.serverRejected("Invalid key format or device ID."))) }
+                return
+            }
+            if statusCode == 429 {
+                let decoded = try? JSONDecoder().decode(VerifyAPIResponse.self, from: data)
+                let msg = decoded?.error ?? decoded?.detail ?? "Too many requests, please retry later"
+                DispatchQueue.main.async { completion(.failure(.rateLimited(msg))) }
                 return
             }
             guard let apiResp = try? JSONDecoder().decode(VerifyAPIResponse.self, from: data) else {

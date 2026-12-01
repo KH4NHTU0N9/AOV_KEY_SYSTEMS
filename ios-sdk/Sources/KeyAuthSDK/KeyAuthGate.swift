@@ -15,17 +15,34 @@ public struct LicenseSessionSnapshot {
 /// Runtime gate supporting both legacy MenuLoad swizzling and standalone KTImGuiOverlay boot.
 @objc(KeyAuthGate)
 public final class KeyAuthGate: NSObject {
-    private static var hookInstalled = false
+    private static let stateLock = NSLock()
+    private static var _hookInstalled = false
     private static var authStarted = false
     private static var isAuthorized = false
     private static var isReverifying = false
     private static var watchdogTimer: Timer?
-    private static var lastReverifyAt: TimeInterval = 0
-    private static var lastAttachAttemptAt: TimeInterval = 0
+    private static var nextReverifyUptime: TimeInterval = 0
+    private static var expiresAtUptime: TimeInterval = 0
+    private static var lastServerIssuedAt: TimeInterval = 0
+    private static var lastClockRollbackHandled = false
+    private static var consecutiveRateLimitCount = 0
+    private static var lastAttachAttemptUptime: TimeInterval = 0
     private static weak var authorizedMenuLoad: NSObject?
     private static weak var pendingMenuLoad: NSObject?
     private static var activeClient: LicenseClient?
     private static var activePayload: LicensePayload?
+
+    private static func isHookInstalled() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _hookInstalled
+    }
+
+    private static func markHookInstalled() {
+        stateLock.lock()
+        _hookInstalled = true
+        stateLock.unlock()
+    }
 
     /// Returns the currently active verified license snapshot, falling back to Keychain cache if available.
     public static func currentLicenseSnapshot() -> LicenseSessionSnapshot? {
@@ -63,12 +80,17 @@ public final class KeyAuthGate: NSObject {
     @objc public static func installHook() {
         #if canImport(UIKit)
         KTTelemetryShield.installIfNeeded()
-        guard !hookInstalled else { return }
-
-        if attemptSwizzle() {
-            hookInstalled = true
+        stateLock.lock()
+        if _hookInstalled {
+            stateLock.unlock()
             return
         }
+        if attemptSwizzle() {
+            _hookInstalled = true
+            stateLock.unlock()
+            return
+        }
+        stateLock.unlock()
 
         // Schedule UIApplication observer and standalone fallback on the main actor.
         DispatchQueue.main.async {
@@ -80,11 +102,14 @@ public final class KeyAuthGate: NSObject {
     #if canImport(UIKit)
     @MainActor
     private static func setupStandaloneFallback() {
-        guard !hookInstalled else { return }
-        if attemptSwizzle() {
-            hookInstalled = true
+        guard !isHookInstalled() else { return }
+        stateLock.lock()
+        if !_hookInstalled && attemptSwizzle() {
+            _hookInstalled = true
+            stateLock.unlock()
             return
         }
+        stateLock.unlock()
 
         NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
@@ -92,22 +117,28 @@ public final class KeyAuthGate: NSObject {
             queue: .main
         ) { _ in
             DispatchQueue.main.async {
-                if !hookInstalled, attemptSwizzle() {
-                    hookInstalled = true
-                    return
+                if !isHookInstalled() {
+                    stateLock.lock()
+                    let installedNow = !_hookInstalled && attemptSwizzle()
+                    if installedNow { _hookInstalled = true }
+                    stateLock.unlock()
+                    if installedNow { return }
                 }
-                if !hookInstalled && !authStarted {
+                if !isHookInstalled() && !authStarted {
                     startStandaloneAuth()
                 }
             }
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            if !hookInstalled, attemptSwizzle() {
-                hookInstalled = true
-                return
+            if !isHookInstalled() {
+                stateLock.lock()
+                let installedNow = !_hookInstalled && attemptSwizzle()
+                if installedNow { _hookInstalled = true }
+                stateLock.unlock()
+                if installedNow { return }
             }
-            if !hookInstalled && !authStarted {
+            if !isHookInstalled() && !authStarted {
                 startStandaloneAuth()
             }
         }
@@ -134,7 +165,7 @@ public final class KeyAuthGate: NSObject {
 
     @MainActor
     private static func startStandaloneAuth() {
-        hookInstalled = true
+        markHookInstalled()
         presentAuthAndUnlock(menuLoadInstance: nil)
     }
 
@@ -200,11 +231,16 @@ public final class KeyAuthGate: NSObject {
         ) { payload in
             isAuthorized = true
             activePayload = payload
-            lastReverifyAt = Date().timeIntervalSince1970
+            let authUptime = ProcessInfo.processInfo.systemUptime
+            consecutiveRateLimitCount = 0
+            nextReverifyUptime = authUptime + 45.0
+            expiresAtUptime = authUptime + max(0.0, payload.expires_at - payload.issued_at)
+            lastServerIssuedAt = max(lastServerIssuedAt, payload.issued_at)
+            lastClockRollbackHandled = false
             let effectiveMenuLoad = (menuLoadInstance as? NSObject) ?? pendingMenuLoad
             pendingMenuLoad = nil
-            TDMenuThemeStyler.installIfNeeded()
             if let obj = effectiveMenuLoad {
+                TDMenuThemeStyler.installIfNeeded()
                 authorizedMenuLoad = obj
                 hideStandaloneOverlay()
                 attachMenu(menuLoadObj: obj)
@@ -219,12 +255,20 @@ public final class KeyAuthGate: NSObject {
                     bringMenuToFrontIfNeeded(menuVC: menuVC, in: activeRoot)
                 }
                 TDMenuThemeStyler.applyToSharedTDMenu()
-            } else {
+            } else if isStandaloneOverlayEnabled() {
+                TDMenuThemeStyler.installIfNeeded()
                 let activeWindow = findKeyWindow() ?? window
                 presentStandaloneOverlay(in: activeWindow, payload: payload, serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
+            } else {
+                hideStandaloneOverlay()
             }
             startOverlayWatchdog(serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
         }
+    }
+
+    private static func isStandaloneOverlayEnabled() -> Bool {
+        let info = Bundle(for: KeyAuthGate.self).infoDictionary ?? [:]
+        return (info["KeyAuthEnableOverlay"] as? Bool) ?? true
     }
 
     @MainActor
@@ -265,7 +309,7 @@ public final class KeyAuthGate: NSObject {
 
     @MainActor
     private static func attachMenu(menuLoadObj: NSObject, preferredWindow: UIWindow? = nil) {
-        lastAttachAttemptAt = Date().timeIntervalSince1970
+        lastAttachAttemptUptime = ProcessInfo.processInfo.systemUptime
         if let preferredWindow,
            preferredWindow.rootViewController != nil,
            let tdClass: AnyClass = objc_getClass("TDMenuController") as? AnyClass {
@@ -375,24 +419,48 @@ public final class KeyAuthGate: NSObject {
     @MainActor
     private static func tickOverlayWatchdog(serverURL: URL, pubKey: String, getKeyRaw: String?) {
         guard isAuthorized, let payload = activePayload else { return }
-        let now = Date().timeIntervalSince1970
+        let uptime = ProcessInfo.processInfo.systemUptime
+        let wallNow = Date().timeIntervalSince1970
+        let clockRolledBack = lastServerIssuedAt > 0 && wallNow < (lastServerIssuedAt - 300.0)
+        if !clockRolledBack {
+            lastClockRollbackHandled = false
+        }
+        let monotonicExpired = expiresAtUptime > 0 && uptime >= expiresAtUptime
+        let wallExpired = wallNow >= payload.expires_at
+        let rollbackCheckDue = clockRolledBack && (!lastClockRollbackHandled || uptime >= nextReverifyUptime)
         if !isReverifying, let client = activeClient,
-           (now >= payload.expires_at || (now - lastReverifyAt) >= 45.0) {
+           (rollbackCheckDue || wallExpired || monotonicExpired || uptime >= nextReverifyUptime) {
             isReverifying = true
-            lastReverifyAt = now
+            if clockRolledBack {
+                lastClockRollbackHandled = true
+            }
+            nextReverifyUptime = uptime + 45.0
             client.verify(key: payload.key, deviceID: payload.device_id) { res in
                 DispatchQueue.main.async {
                     isReverifying = false
+                    let doneUptime = ProcessInfo.processInfo.systemUptime
                     switch res {
                     case .success(let refreshed):
                         activePayload = refreshed
+                        consecutiveRateLimitCount = 0
+                        lastServerIssuedAt = max(lastServerIssuedAt, refreshed.issued_at)
+                        expiresAtUptime = doneUptime + max(0.0, refreshed.expires_at - refreshed.issued_at)
+                        nextReverifyUptime = doneUptime + 45.0
                     case .failure(let err):
-                        if case .networkError = err {
-                            // Keep alive briefly on transient offline drops unless expired
-                            if Date().timeIntervalSince1970 >= payload.expires_at {
+                        switch err {
+                        case .networkError:
+                            // Keep alive briefly on transient offline drops unless expired (wall or monotonic)
+                            if Date().timeIntervalSince1970 >= payload.expires_at || (expiresAtUptime > 0 && doneUptime >= expiresAtUptime) {
                                 revokeAndPrompt(serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
                             }
-                        } else {
+                        case .rateLimited:
+                            // Treat HTTP 429 transiently with backoff instead of immediate revocation
+                            consecutiveRateLimitCount += 1
+                            nextReverifyUptime = doneUptime + min(180.0, 45.0 + Double(consecutiveRateLimitCount) * 30.0)
+                            if Date().timeIntervalSince1970 >= payload.expires_at || (expiresAtUptime > 0 && doneUptime >= expiresAtUptime) || consecutiveRateLimitCount >= 5 {
+                                revokeAndPrompt(serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
+                            }
+                        default:
                             revokeAndPrompt(serverURL: serverURL, pubKey: pubKey, getKeyRaw: getKeyRaw)
                         }
                     }
@@ -417,7 +485,7 @@ public final class KeyAuthGate: NSObject {
                     let wrongWindow = (currentWin !== activeWindow)
                     if activeRoot.presentedViewController == nil,
                        (detached || wrongParent || wrongWindow),
-                       (now - lastAttachAttemptAt) >= 3.0 {
+                       (uptime - lastAttachAttemptUptime) >= 3.0 {
                         if detached {
                             attachMenu(menuLoadObj: menuLoadObj)
                             // Re-target activeWindow directly in case MenuLoad picked a stale scene window.
@@ -430,16 +498,19 @@ public final class KeyAuthGate: NSObject {
                         TDMenuThemeStyler.applyToSharedTDMenu()
                     }
                     bringMenuToFrontIfNeeded(menuVC: menuVC, in: activeRoot)
-                } else if activeRoot.presentedViewController == nil, (now - lastAttachAttemptAt) >= 3.0 {
+                } else if activeRoot.presentedViewController == nil, (uptime - lastAttachAttemptUptime) >= 3.0 {
                     attachMenu(menuLoadObj: menuLoadObj)
                 }
-            } else if activeRoot.presentedViewController == nil, (now - lastAttachAttemptAt) >= 3.0 {
+            } else if activeRoot.presentedViewController == nil, (uptime - lastAttachAttemptUptime) >= 3.0 {
                 attachMenu(menuLoadObj: menuLoadObj)
             }
             return
         }
 
         // Standalone mode only (no KTAOV MenuLoad present)
+        guard isStandaloneOverlayEnabled() else {
+            return
+        }
         if let overlayCls: AnyClass = NSClassFromString("KTImGuiOverlay") {
             let visSel = NSSelectorFromString("isVisible")
             var visible = false
@@ -460,7 +531,12 @@ public final class KeyAuthGate: NSObject {
         isAuthorized = false
         authStarted = false
         isReverifying = false
-        lastAttachAttemptAt = 0
+        consecutiveRateLimitCount = 0
+        nextReverifyUptime = 0
+        expiresAtUptime = 0
+        lastServerIssuedAt = 0
+        lastClockRollbackHandled = false
+        lastAttachAttemptUptime = 0
         pendingMenuLoad = nil
         activePayload = nil
         watchdogTimer?.invalidate()

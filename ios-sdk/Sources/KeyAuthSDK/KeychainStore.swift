@@ -10,6 +10,7 @@ public enum KeychainStore {
     public static let defaultService = "com.ktaov.keyauth"
     private static let deviceAccount = "device_udid"
     private static let keyAccount = "license_key"
+    private static let deviceIDLock = NSLock()
 
     private static func fallbackKey(service: String, account: String) -> String {
         "\(service).\(account)"
@@ -30,9 +31,15 @@ public enum KeychainStore {
         newItem[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let status = SecItemAdd(newItem as CFDictionary, nil)
 
-        // Mirror to UserDefaults so sideloaded builds / macOS without Keychain entitlements still persist state
-        UserDefaults.standard.set(value, forKey: fallbackKey(service: service, account: account))
-        return status == errSecSuccess
+        if status == errSecSuccess {
+            UserDefaults.standard.removeObject(forKey: fallbackKey(service: service, account: account))
+            return true
+        }
+        // Only mirror to UserDefaults when Keychain entitlements are unavailable (-34018)
+        if status == errSecMissingEntitlement {
+            UserDefaults.standard.set(value, forKey: fallbackKey(service: service, account: account))
+        }
+        return false
     }
 
     public static func load(account: String, service: String = defaultService) -> String? {
@@ -69,6 +76,8 @@ public enum KeychainStore {
 
     /// Returns a persistent device ID that survives app reinstalls via Keychain.
     public static func getOrCreateDeviceID(service: String = defaultService) -> String {
+        deviceIDLock.lock()
+        defer { deviceIDLock.unlock() }
         if let cached = load(account: deviceAccount, service: service), !cached.isEmpty {
             return cached
         }

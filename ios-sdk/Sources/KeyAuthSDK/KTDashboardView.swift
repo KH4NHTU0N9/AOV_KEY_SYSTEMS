@@ -1088,6 +1088,12 @@ private final class KTLicenseHeroCard: UIView {
         devLbl.frame = CGRect(x: 9, y: 4, width: max(50, copyDevBtn.frame.minX - 13), height: 21)
     }
 
+    private static let expiryDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm • dd/MM/yyyy"
+        return fmt
+    }()
+
     func refreshCountdown() {
         let now = Date().timeIntervalSince1970
         let snap = KeyAuthGate.currentLicenseSnapshot()
@@ -1101,9 +1107,7 @@ private final class KTLicenseHeroCard: UIView {
             let rem = max(0, expiresAt - now)
             remainingValue.text = KTDashboardView.formatFullRemaining(rem)
 
-            let fmt = DateFormatter()
-            fmt.dateFormat = "HH:mm • dd/MM/yyyy"
-            expiryLabel.text = "HSD: \(fmt.string(from: Date(timeIntervalSince1970: expiresAt)))"
+            expiryLabel.text = "HSD: \(Self.expiryDateFormatter.string(from: Date(timeIntervalSince1970: expiresAt)))"
 
             let isExpired = rem <= 0
             let isLow = !isExpired && rem < 3600

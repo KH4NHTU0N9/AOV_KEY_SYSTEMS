@@ -145,18 +145,31 @@ final class KTCleanMirrorTests: XCTestCase {
         XCTAssertTrue(KTCleanMirrorResolvePath(liveBundle, mirrorApp, noPrivInput, &buf, buf.count))
         XCTAssertEqual(String(cString: buf), "\(mirrorApp)/Frameworks/UnityFramework.framework/UnityFramework")
 
-        // Skip Data/ and injected frameworks even if queried under live bundle
+        // Skip Data/ and injected frameworks/artifacts even if queried under live bundle
         XCTAssertFalse(KTCleanMirrorResolvePath(liveBundle, mirrorApp, "\(liveBundle)/Data/sharedassets0.assets", &buf, buf.count))
         XCTAssertFalse(KTCleanMirrorResolvePath(liveBundle, mirrorApp, "\(liveBundle)/Frameworks/KTAOV.framework/KTAOV", &buf, buf.count))
+        XCTAssertFalse(KTCleanMirrorResolvePath(liveBundle, mirrorApp, "\(liveBundle)/Frameworks/KeyAuthSDK.framework/KeyAuthSDK", &buf, buf.count))
+        XCTAssertFalse(KTCleanMirrorResolvePath(liveBundle, mirrorApp, "\(liveBundle)/Frameworks/Runtime9r53i.framework/Runtime9r53i", &buf, buf.count))
         XCTAssertFalse(KTCleanMirrorResolvePath(liveBundle, mirrorApp, "\(liveBundle)/AoVCheat.zip", &buf, buf.count))
+        XCTAssertFalse(KTCleanMirrorResolvePath(liveBundle, mirrorApp, "\(liveBundle)/embedded.mobileprovision", &buf, buf.count))
+        XCTAssertFalse(KTCleanMirrorResolvePath(liveBundle, mirrorApp, "\(liveBundle)/SignedByEsign", &buf, buf.count))
+        XCTAssertFalse(KTCleanMirrorResolvePath(liveBundle, mirrorApp, "\(liveBundle)/icon.png", &buf, buf.count))
+        XCTAssertFalse(KTCleanMirrorResolvePath(liveBundle, mirrorApp, "\(liveBundle)/icon@2x.png", &buf, buf.count))
+        XCTAssertFalse(KTCleanMirrorResolvePath(liveBundle, mirrorApp, "\(liveBundle)/icon@3x.png", &buf, buf.count))
     }
 
     func testCleanMirrorInstallInitializesFishhookIdempotently() {
         KTCleanMirrorInstall()
         KTCleanMirrorInstall()
         _ = KTCleanMirrorIsReady()
-        // Normal stat outside bundle must still work cleanly through hooked stat()
+        // Normal stat and opendir outside bundle must still work cleanly through hooked calls
         var st = stat()
         XCTAssertEqual(stat("/tmp", &st), 0)
+        if let dir = opendir("/tmp") {
+            XCTAssertNotNil(readdir(dir))
+            closedir(dir)
+        } else {
+            XCTFail("opendir(/tmp) failed after KTCleanMirrorInstall")
+        }
     }
 }

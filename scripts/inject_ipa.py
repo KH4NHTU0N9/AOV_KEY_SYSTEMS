@@ -29,12 +29,29 @@ LC_LOAD_DYLIB = 0xC
 LC_RPATH = 0x8000001C
 
 
+def _safe_zip_target(dest_root: Path, filename: str) -> Path:
+    """Validate zip member filename against Zip Slip path traversal and resolve target under dest_root."""
+    if not filename or "\x00" in filename or filename.startswith(("/", "\\")):
+        raise ValueError(f"Unsafe zip path (Zip Slip): {filename!r}")
+    norm = filename.replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"Unsafe zip path (Zip Slip): {filename!r}")
+    if len(parts) > 0 and ":" in parts[0]:
+        raise ValueError(f"Unsafe zip path (Zip Slip): {filename!r}")
+    target = (dest_root / norm).resolve()
+    if target != dest_root and not target.is_relative_to(dest_root):
+        raise ValueError(f"Unsafe zip path (Zip Slip): {filename!r}")
+    return target
+
+
 def _extract_zip_preserving_attrs(zip_path: Path, dest_dir: Path) -> None:
-    """Extract zip archive while preserving Unix executable bits and symlinks."""
+    """Extract zip archive while preserving Unix executable bits and symlinks safely."""
     dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = dest_dir.resolve()
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
-            target = dest_dir / info.filename
+            target = _safe_zip_target(dest_root, info.filename)
             if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
                 continue
@@ -42,6 +59,11 @@ def _extract_zip_preserving_attrs(zip_path: Path, dest_dir: Path) -> None:
             mode = (info.external_attr >> 16) & 0xFFFF
             if stat.S_ISLNK(mode):
                 link_target = zf.read(info.filename).decode("utf-8")
+                if not link_target or "\x00" in link_target or link_target.startswith(("/", "\\")):
+                    raise ValueError(f"Unsafe symlink target in zip: {info.filename!r} -> {link_target!r}")
+                resolved_link = (target.parent / link_target).resolve()
+                if resolved_link != dest_root and not resolved_link.is_relative_to(dest_root):
+                    raise ValueError(f"Unsafe symlink target escaping destination: {info.filename!r} -> {link_target!r}")
                 if target.exists() or target.is_symlink():
                     target.unlink()
                 os.symlink(link_target, target)
@@ -114,20 +136,35 @@ def inject_load_dylib(macho_bytes: bytearray, dylib_path: str) -> bool:
         raise ValueError(f"Unsupported Mach-O magic: 0x{magic:08x} (expected 64-bit ARM64 Mach-O)")
 
     pos = 32
+    cmd_end = 32 + sizeofcmds
+    if cmd_end > len(macho_bytes):
+        raise ValueError("Mach-O load commands extend beyond file size")
     first_sect_off = len(macho_bytes)
     target_bytes = dylib_path.encode("utf-8")
 
     for _ in range(ncmds):
+        if pos + 8 > cmd_end:
+            raise ValueError("Mach-O load command header truncated")
         cmd, cmdsize = struct.unpack("<II", macho_bytes[pos : pos + 8])
+        if cmdsize < 8 or pos + cmdsize > cmd_end:
+            raise ValueError(f"Invalid Mach-O load command size: {cmdsize}")
         if cmd == LC_LOAD_DYLIB:
+            if cmdsize < 24:
+                raise ValueError(f"Invalid LC_LOAD_DYLIB size: {cmdsize}")
             name_off = struct.unpack("<I", macho_bytes[pos + 8 : pos + 12])[0]
+            if name_off < 24 or name_off >= cmdsize:
+                raise ValueError(f"Invalid LC_LOAD_DYLIB name offset: {name_off}")
             raw_name = macho_bytes[pos + name_off : pos + cmdsize].split(b"\x00", 1)[0]
             if raw_name == target_bytes:
                 return False  # Already injected
         elif cmd == LC_SEGMENT_64:
+            if cmdsize < 72:
+                raise ValueError(f"Invalid LC_SEGMENT_64 size: {cmdsize}")
             segname = macho_bytes[pos + 8 : pos + 24].split(b"\x00", 1)[0]
             nsects = struct.unpack("<I", macho_bytes[pos + 64 : pos + 68])[0]
             if segname == b"__TEXT" and nsects > 0:
+                if 72 + (nsects * 80) > cmdsize:
+                    raise ValueError("Invalid LC_SEGMENT_64 section count")
                 for s in range(nsects):
                     sect_base = pos + 72 + (s * 80)
                     sect_off = struct.unpack("<I", macho_bytes[sect_base + 48 : sect_base + 52])[0]
@@ -135,7 +172,6 @@ def inject_load_dylib(macho_bytes: bytearray, dylib_path: str) -> bool:
                         first_sect_off = min(first_sect_off, sect_off)
         pos += cmdsize
 
-    cmd_end = 32 + sizeofcmds
     raw_len = 24 + len(target_bytes) + 1
     cmdsize = (raw_len + 7) & ~7
 
@@ -151,6 +187,51 @@ def inject_load_dylib(macho_bytes: bytearray, dylib_path: str) -> bool:
     macho_bytes[cmd_end : cmd_end + cmdsize] = load_cmd
     struct.pack_into("<II", macho_bytes, 16, ncmds + 1, sizeofcmds + cmdsize)
     return True
+
+
+def replace_load_dylib(macho_bytes: bytearray, old_framework_name: str, new_dylib_path: str) -> bool:
+    """Replace an existing LC_LOAD_DYLIB entry matching old_framework_name in-place when it fits."""
+    if len(macho_bytes) < 32:
+        raise ValueError("File too small to be a valid Mach-O binary")
+    magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack("<8I", macho_bytes[:32])
+    if magic in (FAT_MAGIC, FAT_CIGAM):
+        raise ValueError("FAT universal Mach-O binaries are not supported; thin to arm64 first with lipo")
+    if magic != MH_MAGIC_64:
+        raise ValueError(f"Unsupported Mach-O magic: 0x{magic:08x}")
+
+    pos = 32
+    cmd_end = 32 + sizeofcmds
+    if cmd_end > len(macho_bytes):
+        raise ValueError("Mach-O load commands extend beyond file size")
+
+    suffix = f"/{old_framework_name}.framework/{old_framework_name}".encode("utf-8")
+    old_exact = old_framework_name.encode("utf-8")
+    new_bytes = new_dylib_path.encode("utf-8")
+    replaced = False
+
+    for _ in range(ncmds):
+        if pos + 8 > cmd_end:
+            raise ValueError("Mach-O load command header truncated")
+        cmd, cmdsize = struct.unpack("<II", macho_bytes[pos : pos + 8])
+        if cmdsize < 8 or pos + cmdsize > cmd_end:
+            raise ValueError(f"Invalid Mach-O load command size: {cmdsize}")
+        if cmd == LC_LOAD_DYLIB:
+            if cmdsize < 24:
+                raise ValueError(f"Invalid LC_LOAD_DYLIB size: {cmdsize}")
+            name_off = struct.unpack("<I", macho_bytes[pos + 8 : pos + 12])[0]
+            if name_off < 24 or name_off >= cmdsize:
+                raise ValueError(f"Invalid LC_LOAD_DYLIB name offset: {name_off}")
+            raw_name = macho_bytes[pos + name_off : pos + cmdsize].split(b"\x00", 1)[0]
+            if raw_name == old_exact or raw_name.endswith(suffix):
+                avail = cmdsize - name_off
+                if len(new_bytes) + 1 > avail:
+                    raise RuntimeError(
+                        f"Replacement dylib path too long for in-place slot ({len(new_bytes) + 1} > {avail}): {new_dylib_path}"
+                    )
+                macho_bytes[pos + name_off : pos + cmdsize] = new_bytes + b"\x00" * (avail - len(new_bytes))
+                replaced = True
+        pos += cmdsize
+    return replaced
 
 
 def patch_awscognito_optional(
@@ -215,6 +296,7 @@ def configure_framework_plist(
     title: str,
     subtitle: str,
     get_key_url: str = "",
+    enable_overlay: bool = True,
 ) -> None:
     """Write KeyAuth server URL, Get-Key URL, and Ed25519 public key into Info.plist."""
     plist_path = framework_dir / "Info.plist"
@@ -246,6 +328,7 @@ def configure_framework_plist(
         plist_data["KeyAuthGetKeyURL"] = clean_getkey
     else:
         plist_data.pop("KeyAuthGetKeyURL", None)
+    plist_data["KeyAuthEnableOverlay"] = bool(enable_overlay)
 
     with plist_path.open("wb") as f:
         plistlib.dump(plist_data, f)
@@ -341,6 +424,65 @@ def resolve_injection_target(app_dir: Path, target_mode: str) -> tuple[Path, Pat
     raise RuntimeError("No supported target binary (KTAOV, UnityFramework, main executable, or AWSCognito) found in .app")
 
 
+def _iter_bundle_macho_binaries(app_dir: Path) -> list[Path]:
+    """Return main app executable and framework/extension Mach-O binaries under app_dir."""
+    bins: list[Path] = []
+    app_plist = app_dir / "Info.plist"
+    exec_name = app_dir.stem
+    if app_plist.exists():
+        pdata = plistlib.loads(app_plist.read_bytes())
+        exec_name = str(pdata.get("CFBundleExecutable") or exec_name)
+    main_bin = app_dir / exec_name
+    if main_bin.is_file():
+        bins.append(main_bin)
+
+    frameworks_dir = app_dir / "Frameworks"
+    if frameworks_dir.is_dir():
+        for fw in sorted(frameworks_dir.glob("*.framework")):
+            if fw.name == "KeyAuthSDK.framework":
+                continue
+            cand = fw / fw.stem
+            if cand.is_file():
+                bins.append(cand)
+
+    plugins_dir = app_dir / "PlugIns"
+    if plugins_dir.is_dir():
+        for appex in sorted(plugins_dir.glob("*.appex")):
+            cand = appex / appex.stem
+            if cand.is_file():
+                bins.append(cand)
+    return bins
+
+
+def _replace_framework_references(app_dir: Path, old_framework_name: str, new_dylib_path: str) -> list[Path]:
+    """Replace LC_LOAD_DYLIB links to old_framework_name across app Mach-Os and remove the old framework."""
+    if (
+        not old_framework_name
+        or "/" in old_framework_name
+        or "\\" in old_framework_name
+        or ".." in old_framework_name
+    ):
+        raise ValueError(f"Invalid --replace-framework name: {old_framework_name!r}")
+
+    modified: list[Path] = []
+    for bin_path in _iter_bundle_macho_binaries(app_dir):
+        raw = bytearray(bin_path.read_bytes())
+        if len(raw) < 4 or struct.unpack("<I", raw[:4])[0] != MH_MAGIC_64:
+            continue
+        if replace_load_dylib(raw, old_framework_name, new_dylib_path):
+            bin_path.write_bytes(raw)
+            os.chmod(bin_path, 0o755)
+            modified.append(bin_path)
+
+    if not modified:
+        raise RuntimeError(f"No Mach-O binaries linked {old_framework_name}.framework/{old_framework_name}")
+
+    old_fw_dir = app_dir / "Frameworks" / f"{old_framework_name}.framework"
+    if old_fw_dir.exists():
+        shutil.rmtree(old_fw_dir)
+    return modified
+
+
 def build_ipa(
     ipa_path: Path,
     framework_path: Path,
@@ -351,13 +493,16 @@ def build_ipa(
     target_mode: str = "auto",
     menu_name: str | None = "KT AOV",
     github_url: str | None = "https://github.com/KH4NHTU0N9",
-    bundle_id: str = "com.ktaov.aovx",
+    bundle_id: str | None = "com.ktaov.aovx",
     display_name: str | None = None,
     short_version: str | None = None,
     anogs_bin_path: Path | None = None,
     clean_mirror_zip: Path | None = None,
     patch_anogs: bool = False,
     patch_ktaov_fullslot_flag: bool = False,
+    replace_framework: str | None = None,
+    enable_overlay: bool = True,
+    keep_metadata: bool = False,
     title: str = "KT AOV",
     subtitle: str = "Enter your activation key",
     allow_http: bool = False,
@@ -401,40 +546,60 @@ def build_ipa(
         frameworks_dir = app_dir / "Frameworks"
         frameworks_dir.mkdir(exist_ok=True)
 
-        target_bin, target_fw, dylib_install = resolve_injection_target(app_dir, target_mode)
-        print(f"[2] Target binary: {target_bin.relative_to(payload_stage)} ({dylib_install})")
+        target_bin: Path | None = None
+        target_fw: Path | None = None
+        if replace_framework:
+            print(f"[2] Replacing {replace_framework}.framework references in-place with KeyAuthSDK...")
+            dylib_install = "@executable_path/Frameworks/KeyAuthSDK.framework/KeyAuthSDK"
+        else:
+            target_bin, target_fw, dylib_install = resolve_injection_target(app_dir, target_mode)
+            print(f"[2] Target binary: {target_bin.relative_to(payload_stage)} ({dylib_install})")
 
         print("[3] Installing & configuring KeyAuthSDK.framework...")
         dst_fw = frameworks_dir / "KeyAuthSDK.framework"
         if dst_fw.exists():
             shutil.rmtree(dst_fw)
         shutil.copytree(framework_path, dst_fw, symlinks=True)
-        configure_framework_plist(dst_fw, server_url, public_key, title, subtitle, get_key_url=get_key_url)
+        configure_framework_plist(
+            dst_fw,
+            server_url,
+            public_key,
+            title,
+            subtitle,
+            get_key_url=get_key_url,
+            enable_overlay=enable_overlay,
+        )
 
-        raw_target = bytearray(target_bin.read_bytes())
-        if "@rpath" in dylib_install:
-            rpaths = list_rpaths(raw_target)
-            if not rpaths:
-                exec_name = app_dir.stem
-                app_plist = app_dir / "Info.plist"
-                if app_plist.exists():
-                    pdata = plistlib.loads(app_plist.read_bytes())
-                    exec_name = str(pdata.get("CFBundleExecutable") or exec_name)
-                main_bin = app_dir / exec_name
-                if main_bin.exists():
-                    rpaths = list_rpaths(main_bin.read_bytes())
-            if not rpaths:
-                dylib_install = "@executable_path/Frameworks/KeyAuthSDK.framework/KeyAuthSDK"
+        if replace_framework:
+            replaced_bins = _replace_framework_references(app_dir, replace_framework, dylib_install)
+            rels = [str(p.relative_to(payload_stage)) for p in replaced_bins]
+            print(f"    Replaced {replace_framework} -> {dylib_install} in {len(replaced_bins)} binaries: {rels}")
+        else:
+            assert target_bin is not None
+            raw_target = bytearray(target_bin.read_bytes())
+            if "@rpath" in dylib_install:
+                rpaths = list_rpaths(raw_target)
+                if not rpaths:
+                    exec_name = app_dir.stem
+                    app_plist = app_dir / "Info.plist"
+                    if app_plist.exists():
+                        pdata = plistlib.loads(app_plist.read_bytes())
+                        exec_name = str(pdata.get("CFBundleExecutable") or exec_name)
+                    main_bin = app_dir / exec_name
+                    if main_bin.exists():
+                        rpaths = list_rpaths(main_bin.read_bytes())
+                if not rpaths:
+                    dylib_install = "@executable_path/Frameworks/KeyAuthSDK.framework/KeyAuthSDK"
 
-        added = inject_load_dylib(raw_target, dylib_install)
-        print(f"    LC_LOAD_DYLIB added ({dylib_install}): {added}")
-        if target_mode == "awscognito" or (target_fw and target_fw.name == "AWSCognito.framework"):
-            patch_awscognito_optional(raw_target, menu_name, github_url=github_url)
-        elif patch_ktaov_fullslot_flag and target_fw and target_fw.name == "KTAOV.framework":
-            ktaov_patched = patch_ktaov_fullslot.patch_ktaov_bytes(raw_target)
-            print(f"    Applied {ktaov_patched} KTAOV fullslot patches")
-        target_bin.write_bytes(raw_target)
-        os.chmod(target_bin, 0o755)
+            added = inject_load_dylib(raw_target, dylib_install)
+            print(f"    LC_LOAD_DYLIB added ({dylib_install}): {added}")
+            if target_mode == "awscognito" or (target_fw and target_fw.name == "AWSCognito.framework"):
+                patch_awscognito_optional(raw_target, menu_name, github_url=github_url)
+            elif patch_ktaov_fullslot_flag and target_fw and target_fw.name == "KTAOV.framework":
+                ktaov_patched = patch_ktaov_fullslot.patch_ktaov_bytes(raw_target)
+                print(f"    Applied {ktaov_patched} KTAOV fullslot patches")
+            target_bin.write_bytes(raw_target)
+            os.chmod(target_bin, 0o755)
 
         if anogs_bin_path is not None:
             if not anogs_bin_path.exists():
@@ -473,18 +638,19 @@ def build_ipa(
 
         extra_signed_fws = configure_app_plist(
             app_dir,
-            bundle_id=bundle_id,
+            bundle_id=None if keep_metadata else bundle_id,
             allow_http=allow_http,
             enable_120hz=enable_120hz,
-            display_name=display_name,
-            short_version=short_version,
+            display_name=None if keep_metadata else display_name,
+            short_version=None if keep_metadata else short_version,
         )
 
         if sign and sys.platform == "darwin":
             print("[4] Ad-hoc codesigning nested bundles inside-out and outer .app...")
-            esign_marker = app_dir / "SignedByEsign"
-            if esign_marker.exists() or esign_marker.is_symlink():
-                esign_marker.unlink()
+            for stale_name in ("SignedByEsign", "embedded.mobileprovision"):
+                stale_file = app_dir / stale_name
+                if stale_file.exists() or stale_file.is_symlink():
+                    stale_file.unlink()
 
             to_sign: list[Path] = []
             seen: set[Path] = set()
@@ -542,6 +708,9 @@ def main() -> None:
     parser.add_argument("--clean-mirror", default=None, help="Optional path to AoVCheat.zip clean app mirror to embed in .app/")
     parser.add_argument("--patch-anogs", action="store_true", help="Verify/apply exact 40-RET thamkhao patches to anogs (and revert stray 0x033b80)")
     parser.add_argument("--patch-ktaov-fullslot", action="store_true", help="Apply KTAOV 5-word fullslot separation patch when targeting KTAOV.framework")
+    parser.add_argument("--replace-framework", default=None, help="Replace an existing embedded framework (e.g. Utility6ynn9) in-place with KeyAuthSDK")
+    parser.add_argument("--no-overlay", action="store_true", help="Disable standalone KTImGuiOverlay floating HUD after license unlock")
+    parser.add_argument("--keep-metadata", action="store_true", help="Keep original app Info.plist bundle ID, display name, and version untouched")
     parser.add_argument("--title", default="KT AOV", help="Key prompt modal title")
     parser.add_argument("--subtitle", default="Enter your activation key", help="Key prompt modal subtitle")
     parser.add_argument("--allow-http", action="store_true", help="Enable NSAllowsArbitraryLoads in .app/Info.plist for LAN HTTP tests")
@@ -567,6 +736,9 @@ def main() -> None:
         clean_mirror_zip=Path(args.clean_mirror) if args.clean_mirror else None,
         patch_anogs=args.patch_anogs,
         patch_ktaov_fullslot_flag=args.patch_ktaov_fullslot,
+        replace_framework=args.replace_framework,
+        enable_overlay=not args.no_overlay,
+        keep_metadata=args.keep_metadata,
         title=args.title,
         subtitle=args.subtitle,
         allow_http=args.allow_http,

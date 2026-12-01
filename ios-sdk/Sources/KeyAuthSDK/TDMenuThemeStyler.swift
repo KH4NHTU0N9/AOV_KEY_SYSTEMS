@@ -1,5 +1,6 @@
 // ios-sdk/Sources/KeyAuthSDK/TDMenuThemeStyler.swift
 #if canImport(UIKit)
+import Darwin
 import ObjectiveC
 import UIKit
 
@@ -170,7 +171,13 @@ enum TDMenuThemeStyler {
         guard let tdClass: AnyClass = objc_getClass("TDMenuController") as? AnyClass else { return nil }
         let heldSel = NSSelectorFromString("equipmentHeld:")
         guard let method = class_getInstanceMethod(tdClass, heldSel) else { return nil }
-        let impAddr = UInt(bitPattern: method_getImplementation(method))
+        let imp = method_getImplementation(method)
+        var info = Dl_info()
+        guard dladdr(UnsafeRawPointer(imp), &info) != 0,
+              let fname = info.dli_fname else { return nil }
+        let imagePath = String(cString: fname)
+        guard (imagePath as NSString).lastPathComponent == "KTAOV" else { return nil }
+        let impAddr = UInt(bitPattern: imp)
         let kEquipmentHeldOffset: UInt = 0x24275b8
         guard impAddr > kEquipmentHeldOffset else { return nil }
         let slide = impAddr - kEquipmentHeldOffset
