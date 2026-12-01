@@ -770,7 +770,7 @@ final class KTDashboardView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: - Actions
 
-    @objc private func tabButtonTapped(_ sender: UIButton) {
+    @objc private func tabButtonTapped(_ sender: UIControl) {
         let targetIndex = sender.tag
         updateRailSelection(tabIndex: targetIndex)
         guard let menuVC else { return }
