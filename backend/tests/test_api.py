@@ -266,3 +266,54 @@ def test_admin_logs_limit_bounds(client: TestClient):
     assert client.get("/api/admin/logs?limit=501", headers=headers).status_code == 422
     assert client.get("/api/admin/logs?limit=1", headers=headers).status_code == 200
     assert client.get("/api/admin/logs?limit=500", headers=headers).status_code == 200
+
+
+def test_getkey_proxy_routes_and_fallback(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    import httpx
+
+    captured: list[tuple[str, str, dict, bytes | None]] = []
+
+    class FakeResponse:
+        def __init__(self, status_code: int, content: bytes, content_type: str):
+            self.status_code = status_code
+            self.content = content
+            self.headers = {"content-type": content_type}
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def request(self, method: str, url: str, headers: dict, content: bytes | None):
+            captured.append((method, url, headers, content))
+            if "/api/v1/step/init" in url:
+                return FakeResponse(200, b'{"ok":true,"step":3}', "application/json")
+            return FakeResponse(200, b"<html>step3</html>", "text/html; charset=utf-8")
+
+    monkeypatch.setenv("GETKEY_INTERNAL_URL", "http://127.0.0.1:8010")
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    r_get = client.get("/step?step=3&token=tok123", headers={"User-Agent": "Mozilla/5.0"})
+    assert r_get.status_code == 200
+    assert r_get.text == "<html>step3</html>"
+    assert captured[-1][0] == "GET"
+    assert captured[-1][1] == "http://127.0.0.1:8010/step?step=3&token=tok123"
+
+    r_post = client.post("/api/v1/step/init?step=3&token=tok123", json={"probe": 1})
+    assert r_post.status_code == 200
+    assert r_post.json() == {"ok": True, "step": 3}
+    assert captured[-1][0] == "POST"
+    assert captured[-1][1] == "http://127.0.0.1:8010/api/v1/step/init?step=3&token=tok123"
+
+    class DownAsyncClient(FakeAsyncClient):
+        async def request(self, method: str, url: str, headers: dict, content: bytes | None):
+            raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(httpx, "AsyncClient", DownAsyncClient)
+    r_down = client.get("/step?step=3&token=tok123")
+    assert r_down.status_code == 502

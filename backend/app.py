@@ -1,13 +1,15 @@
 # backend/app.py
 import hmac
+import os
 import threading
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 import crypto
@@ -208,3 +210,62 @@ def admin_delete_key(license_key: str):
 @app.get("/api/admin/logs", dependencies=[Depends(require_admin)])
 def admin_list_logs(limit: int = Query(default=50, ge=1, le=500)):
     return {"logs": db.list_logs(limit)}
+
+
+def _getkey_internal_url() -> str:
+    return os.environ.get("GETKEY_INTERNAL_URL", "http://127.0.0.1:8010").strip().rstrip("/")
+
+
+async def _proxy_to_getkey(request: Request) -> Response:
+    """Forward GetKey portal routes landing on :443 (e.g. when a shortener strips :8443) to local GetKey."""
+    base = _getkey_internal_url()
+    if not base:
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    target_url = f"{base}{request.url.path}"
+    if request.url.query:
+        target_url = f"{target_url}?{request.url.query}"
+
+    fwd_headers: dict[str, str] = {}
+    for key in ("user-agent", "accept", "content-type", "cf-connecting-ip", "x-forwarded-for"):
+        val = request.headers.get(key)
+        if val:
+            fwd_headers[key] = val
+    if "x-forwarded-for" not in fwd_headers and request.client and request.client.host:
+        fwd_headers["x-forwarded-for"] = request.client.host
+
+    body = await request.body()
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
+            upstream = await client.request(
+                method=request.method,
+                url=target_url,
+                headers=fwd_headers,
+                content=body if body else None,
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"GetKey upstream unreachable: {type(exc).__name__}")
+
+    resp_headers: dict[str, str] = {}
+    if "location" in upstream.headers:
+        resp_headers["location"] = upstream.headers["location"]
+    return Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+        headers=resp_headers,
+        media_type=upstream.headers.get("content-type"),
+    )
+
+
+@app.api_route("/get-key", methods=["GET"], include_in_schema=False)
+@app.api_route("/get-key/", methods=["GET"], include_in_schema=False)
+@app.api_route("/step", methods=["GET"], include_in_schema=False)
+@app.api_route("/step2", methods=["GET"], include_in_schema=False)
+@app.api_route("/unlock", methods=["GET"], include_in_schema=False)
+@app.api_route("/api/v1/challenge", methods=["GET"], include_in_schema=False)
+@app.api_route("/api/v1/sessions", methods=["POST"], include_in_schema=False)
+@app.api_route("/api/v1/step/init", methods=["POST"], include_in_schema=False)
+@app.api_route("/api/v1/step2/init", methods=["POST"], include_in_schema=False)
+@app.api_route("/api/v1/claim", methods=["POST"], include_in_schema=False)
+async def proxy_getkey_routes(request: Request):
+    return await _proxy_to_getkey(request)
