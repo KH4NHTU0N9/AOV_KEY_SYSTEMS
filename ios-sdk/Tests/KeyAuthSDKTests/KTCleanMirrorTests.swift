@@ -181,6 +181,20 @@ final class KTCleanMirrorTests: XCTestCase {
         XCTAssertFalse(KTCleanMirrorIsLiveOnlyRelative("Frameworks/aovnet.framework.bak/aovnet"))
         XCTAssertFalse(KTCleanMirrorIsLiveOnlyRelative("Frameworks/UnityFramework.framework/UnityFramework"))
         XCTAssertFalse(KTCleanMirrorIsLiveOnlyRelative("Frameworks/anogs.framework/anogs"))
+
+        let liveBundle = "/private/var/containers/Bundle/Application/UUID-123/kgvn.app"
+        let zipPath = "\(liveBundle)/AoVCheat.zip"
+        let sdkPath = "\(liveBundle)/Frameworks/KeyAuthSDK.framework/KeyAuthSDK"
+
+        // AoVCheat.zip must stay hidden from anogs/anort, but remain readable for aovnet itself.
+        XCTAssertTrue(KTCleanMirrorShouldHidePathForRole(liveBundle, zipPath, true, false))
+        XCTAssertFalse(KTCleanMirrorShouldHidePathForRole(liveBundle, zipPath, false, true))
+        XCTAssertFalse(KTCleanMirrorShouldHidePathForRole(liveBundle, zipPath, false, false))
+
+        // Injected auth framework remains hidden from both anti-tamper and aovnet callers.
+        XCTAssertTrue(KTCleanMirrorShouldHidePathForRole(liveBundle, sdkPath, true, false))
+        XCTAssertTrue(KTCleanMirrorShouldHidePathForRole(liveBundle, sdkPath, false, true))
+        XCTAssertFalse(KTCleanMirrorShouldHidePathForRole(liveBundle, sdkPath, false, false))
     }
 
     func testYongBridgeDefersOpenUntilAuthorizedAndNeutralizesAntiCrack() throws {

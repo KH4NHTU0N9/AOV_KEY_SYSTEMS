@@ -18,6 +18,14 @@ bool KTCleanMirrorIsReady(void);
 /// Returns true when a bundle-relative path must remain anchored to the live bundle for non-antitamper callers.
 bool KTCleanMirrorIsLiveOnlyRelative(const char *rel);
 
+/// Returns true when inputPath inside live bundlePath must be hidden (ENOENT) for the given caller role.
+bool KTCleanMirrorShouldHidePathForRole(
+    const char *bundlePath,
+    const char *inputPath,
+    bool isAntiTamperCaller,
+    bool isAovnetCaller
+);
+
 /// Streams a standard ZIP archive safely into destDir (rejecting path traversal).
 bool KTCleanMirrorExtractZip(const char *zipPath, const char *destDir);
 

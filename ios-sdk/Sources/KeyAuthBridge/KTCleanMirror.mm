@@ -86,6 +86,10 @@ static void *(*orig_dlopen)(const char *, int) = nullptr;
 static IMP orig_bundleIdentifier = nullptr;
 static IMP orig_infoDictionary = nullptr;
 static IMP orig_objectForInfoKey = nullptr;
+static IMP orig_pathForResourceType = nullptr;
+static IMP orig_pathForResourceTypeDir = nullptr;
+static IMP orig_urlForResourceExt = nullptr;
+static IMP orig_urlForResourceExtSub = nullptr;
 static IMP orig_dictWithContentsOfFile = nullptr;
 
 static inline int kt_raw_open(const char *path, int oflag, mode_t mode = 0) {
@@ -319,10 +323,12 @@ static bool kt_build_abs_at(int dirfd, const char *path, char *fullBuf, size_t f
 }
 
 static bool kt_should_hide_path_for_caller(const char *absPath, uintptr_t caller) {
-    if (!absPath || !sLiveBundlePath[0] || !kt_is_module_hidden_caller(caller)) return false;
-    const char *rel = nullptr;
-    if (!kt_match_bundle_relative(sLiveBundlePath, absPath, &rel)) return false;
-    return kt_is_injected_only_relative(rel);
+    return KTCleanMirrorShouldHidePathForRole(
+        sLiveBundlePath,
+        absPath,
+        kt_is_antitamper_caller(caller),
+        kt_is_aovnet_caller(caller)
+    );
 }
 
 static inline bool kt_is_aovnet_bundle_relative(const char *rel) {
@@ -494,6 +500,95 @@ static id kt_hooked_objectForInfoDictionaryKey(id self, SEL _cmd, NSString *key)
     return ((id(*)(id, SEL, NSString *))orig_objectForInfoKey)(self, _cmd, key);
 }
 
+static bool kt_is_aovcheat_zip_resource(NSString *name, NSString *ext, NSString *subpath) {
+    if (subpath.length > 0) return false;
+    return [name isEqualToString:@"AoVCheat"] && [ext isEqualToString:@"zip"];
+}
+
+static bool kt_is_injected_bundle_resource(NSString *name, NSString *ext, NSString *subpath) {
+    if (!name.length) return false;
+    if (subpath.length == 0) {
+        if ([name isEqualToString:@"embedded"] && [ext isEqualToString:@"mobileprovision"]) return true;
+        if ([name isEqualToString:@"SignedByEsign"] && ext.length == 0) return true;
+        if ([name isEqualToString:@".Dump_GBLW"] && [ext isEqualToString:@"txt"]) return true;
+    }
+    return ([name isEqualToString:@"KeyAuthSDK"] ||
+            [name isEqualToString:@"KTAOV"] ||
+            [name isEqualToString:@"Runtime9r53i"]);
+}
+
+static NSString *kt_live_aovcheat_zip_path(void) {
+    if (!sLiveBundlePath[0]) return nil;
+    char zipPath[PATH_MAX];
+    int n = snprintf(zipPath, sizeof(zipPath), "%s/AoVCheat.zip", sLiveBundlePath);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(zipPath)) return nil;
+    if (kt_raw_access(zipPath, F_OK) != 0) return nil;
+    return [NSString stringWithUTF8String:zipPath];
+}
+
+static NSString *kt_intercept_bundle_resource_path(
+    id self,
+    NSString *name,
+    NSString *ext,
+    NSString *subpath,
+    uintptr_t caller,
+    BOOL *handled
+) {
+    *handled = NO;
+    if (self != [NSBundle mainBundle] || !name.length) {
+        return nil;
+    }
+    if (kt_is_aovcheat_zip_resource(name, ext, subpath)) {
+        if (kt_is_antitamper_caller(caller)) {
+            *handled = YES;
+            return nil;
+        }
+        NSString *livePath = kt_live_aovcheat_zip_path();
+        if (livePath != nil) {
+            *handled = YES;
+            return livePath;
+        }
+        return nil;
+    }
+    if (kt_is_module_hidden_caller(caller) && kt_is_injected_bundle_resource(name, ext, subpath)) {
+        *handled = YES;
+        return nil;
+    }
+    return nil;
+}
+
+static NSString *kt_hooked_pathForResourceType(id self, SEL _cmd, NSString *name, NSString *ext) {
+    uintptr_t caller = kt_strip_addr(__builtin_return_address(0));
+    BOOL handled = NO;
+    NSString *overridePath = kt_intercept_bundle_resource_path(self, name, ext, nil, caller, &handled);
+    if (handled) return overridePath;
+    return ((NSString *(*)(id, SEL, NSString *, NSString *))orig_pathForResourceType)(self, _cmd, name, ext);
+}
+
+static NSString *kt_hooked_pathForResourceTypeDir(id self, SEL _cmd, NSString *name, NSString *ext, NSString *subpath) {
+    uintptr_t caller = kt_strip_addr(__builtin_return_address(0));
+    BOOL handled = NO;
+    NSString *overridePath = kt_intercept_bundle_resource_path(self, name, ext, subpath, caller, &handled);
+    if (handled) return overridePath;
+    return ((NSString *(*)(id, SEL, NSString *, NSString *, NSString *))orig_pathForResourceTypeDir)(self, _cmd, name, ext, subpath);
+}
+
+static NSURL *kt_hooked_urlForResourceExt(id self, SEL _cmd, NSString *name, NSString *ext) {
+    uintptr_t caller = kt_strip_addr(__builtin_return_address(0));
+    BOOL handled = NO;
+    NSString *overridePath = kt_intercept_bundle_resource_path(self, name, ext, nil, caller, &handled);
+    if (handled) return overridePath ? [NSURL fileURLWithPath:overridePath] : nil;
+    return ((NSURL *(*)(id, SEL, NSString *, NSString *))orig_urlForResourceExt)(self, _cmd, name, ext);
+}
+
+static NSURL *kt_hooked_urlForResourceExtSub(id self, SEL _cmd, NSString *name, NSString *ext, NSString *subpath) {
+    uintptr_t caller = kt_strip_addr(__builtin_return_address(0));
+    BOOL handled = NO;
+    NSString *overridePath = kt_intercept_bundle_resource_path(self, name, ext, subpath, caller, &handled);
+    if (handled) return overridePath ? [NSURL fileURLWithPath:overridePath] : nil;
+    return ((NSURL *(*)(id, SEL, NSString *, NSString *, NSString *))orig_urlForResourceExtSub)(self, _cmd, name, ext, subpath);
+}
+
 static id kt_hooked_dictWithContentsOfFile(id self, SEL _cmd, NSString *path) {
     uintptr_t caller = kt_strip_addr(__builtin_return_address(0));
     NSString *targetPath = path;
@@ -529,6 +624,22 @@ static void kt_install_bundle_swizzles_once() {
         Method mKey = class_getInstanceMethod(bundleCls, @selector(objectForInfoDictionaryKey:));
         if (mKey) {
             orig_objectForInfoKey = method_setImplementation(mKey, (IMP)kt_hooked_objectForInfoDictionaryKey);
+        }
+        Method mPath = class_getInstanceMethod(bundleCls, @selector(pathForResource:ofType:));
+        if (mPath) {
+            orig_pathForResourceType = method_setImplementation(mPath, (IMP)kt_hooked_pathForResourceType);
+        }
+        Method mPathDir = class_getInstanceMethod(bundleCls, @selector(pathForResource:ofType:inDirectory:));
+        if (mPathDir) {
+            orig_pathForResourceTypeDir = method_setImplementation(mPathDir, (IMP)kt_hooked_pathForResourceTypeDir);
+        }
+        Method mUrl = class_getInstanceMethod(bundleCls, @selector(URLForResource:withExtension:));
+        if (mUrl) {
+            orig_urlForResourceExt = method_setImplementation(mUrl, (IMP)kt_hooked_urlForResourceExt);
+        }
+        Method mUrlSub = class_getInstanceMethod(bundleCls, @selector(URLForResource:withExtension:subdirectory:));
+        if (mUrlSub) {
+            orig_urlForResourceExtSub = method_setImplementation(mUrlSub, (IMP)kt_hooked_urlForResourceExtSub);
         }
     }
 
@@ -1274,6 +1385,22 @@ bool KTCleanMirrorIsReady(void) {
 
 bool KTCleanMirrorIsLiveOnlyRelative(const char *rel) {
     return kt_is_aovnet_bundle_relative(rel);
+}
+
+bool KTCleanMirrorShouldHidePathForRole(
+    const char *bundlePath,
+    const char *inputPath,
+    bool isAntiTamperCaller,
+    bool isAovnetCaller
+) {
+    if (!bundlePath || !bundlePath[0] || !inputPath) return false;
+    if (!isAntiTamperCaller && !isAovnetCaller) return false;
+    const char *rel = nullptr;
+    if (!kt_match_bundle_relative(bundlePath, inputPath, &rel)) return false;
+    if (strcmp(rel, "AoVCheat.zip") == 0) {
+        return isAntiTamperCaller;
+    }
+    return kt_is_injected_only_relative(rel);
 }
 
 void KTCleanMirrorInstall(void) {
