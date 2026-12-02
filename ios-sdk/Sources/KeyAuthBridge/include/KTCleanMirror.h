@@ -15,6 +15,9 @@ void KTCleanMirrorInstall(void);
 /// Returns true once AoVCheat.zip has been verified/extracted and clean-mirror redirection is active.
 bool KTCleanMirrorIsReady(void);
 
+/// Returns true when a bundle-relative path must remain anchored to the live bundle for non-antitamper callers.
+bool KTCleanMirrorIsLiveOnlyRelative(const char *rel);
+
 /// Streams a standard ZIP archive safely into destDir (rejecting path traversal).
 bool KTCleanMirrorExtractZip(const char *zipPath, const char *destDir);
 

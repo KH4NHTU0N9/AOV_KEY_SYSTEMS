@@ -66,6 +66,38 @@ public final class KeyAuthGate: NSObject {
             issuedAt: 0
         )
     }
+
+    @objc public static func isLicenseAuthorized() -> Bool {
+        return isAuthorized
+    }
+
+    @objc public static func activeLicenseKey() -> NSString? {
+        return (activePayload?.key ?? KeychainStore.savedLicenseKey()) as NSString?
+    }
+
+    @objc public static func activeDeviceID() -> NSString? {
+        return (activePayload?.device_id ?? KeychainStore.getOrCreateDeviceID()) as NSString?
+    }
+
+    @objc public static func activeExpirationUnix() -> Double {
+        return activePayload?.expires_at ?? 0.0
+    }
+
+    internal static func setLicenseStateForTesting(authorized: Bool, key: String? = nil, deviceID: String? = nil, expiresAt: Double = 0.0) {
+        isAuthorized = authorized
+        if authorized, let key, let deviceID {
+            activePayload = LicensePayload(
+                status: "active",
+                key: key,
+                device_id: deviceID,
+                expires_at: expiresAt,
+                issued_at: Date().timeIntervalSince1970,
+                nonce: "test"
+            )
+        } else {
+            activePayload = nil
+        }
+    }
     #if canImport(UIKit)
     @MainActor private static var overlayBridgeHandler: ((UIWindow, LicensePayload, URL, String, String?) -> Void)?
 
@@ -231,6 +263,10 @@ public final class KeyAuthGate: NSObject {
         ) { payload in
             isAuthorized = true
             activePayload = payload
+            NotificationCenter.default.post(
+                name: Notification.Name("KTKeyAuthDidAuthorizeNotification"),
+                object: nil
+            )
             let authUptime = ProcessInfo.processInfo.systemUptime
             consecutiveRateLimitCount = 0
             nextReverifyUptime = authUptime + 45.0

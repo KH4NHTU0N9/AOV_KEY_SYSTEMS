@@ -1,6 +1,8 @@
 // ios-sdk/Tests/KeyAuthSDKTests/KTCleanMirrorTests.swift
 import Foundation
 import KeyAuthBridge
+@testable import KeyAuthSDK
+import ObjectiveC
 import XCTest
 import zlib
 
@@ -171,5 +173,119 @@ final class KTCleanMirrorTests: XCTestCase {
         } else {
             XCTFail("opendir(/tmp) failed after KTCleanMirrorInstall")
         }
+    }
+
+    func testLiveOnlyRelativeAllowsRealAovnetReads() {
+        XCTAssertTrue(KTCleanMirrorIsLiveOnlyRelative("Frameworks/aovnet.framework"))
+        XCTAssertTrue(KTCleanMirrorIsLiveOnlyRelative("Frameworks/aovnet.framework/aovnet"))
+        XCTAssertFalse(KTCleanMirrorIsLiveOnlyRelative("Frameworks/aovnet.framework.bak/aovnet"))
+        XCTAssertFalse(KTCleanMirrorIsLiveOnlyRelative("Frameworks/UnityFramework.framework/UnityFramework"))
+        XCTAssertFalse(KTCleanMirrorIsLiveOnlyRelative("Frameworks/anogs.framework/anogs"))
+    }
+
+    func testYongBridgeDefersOpenUntilAuthorizedAndNeutralizesAntiCrack() throws {
+        KeyAuthGate.setLicenseStateForTesting(authorized: false)
+        defer { KeyAuthGate.setLicenseStateForTesting(authorized: false) }
+
+        var origOpenCalled = false
+        var origAntiCrackCalled = false
+
+        // Register dynamic mock YONG38 class if not already registered
+        let cls: AnyClass
+        if let existing = NSClassFromString("YONG38") {
+            cls = existing
+        } else {
+            guard let pair = objc_allocateClassPair(NSObject.self, "YONG38", 0) else {
+                XCTFail("Failed to allocate mock YONG38 class")
+                return
+            }
+
+            let origOpenImp = imp_implementationWithBlock({ (_: AnyObject, _: AnyObject?, _: AnyObject?) in
+                origOpenCalled = true
+            } as @convention(block) (AnyObject, AnyObject?, AnyObject?) -> Void)
+            let origAcImp = imp_implementationWithBlock({ (_: AnyObject) in
+                origAntiCrackCalled = true
+            } as @convention(block) (AnyObject) -> Void)
+            let boolFalseImp = imp_implementationWithBlock({ (_: AnyObject) -> Bool in
+                return false
+            } as @convention(block) (AnyObject) -> Bool)
+            let intZeroImp = imp_implementationWithBlock({ (_: AnyObject) -> Int in
+                return 0
+            } as @convention(block) (AnyObject) -> Int)
+            let emptyStrImp = imp_implementationWithBlock({ (_: AnyObject) -> NSString in
+                return ""
+            } as @convention(block) (AnyObject) -> NSString)
+
+            class_addMethod(pair, NSSelectorFromString("open:onErr:"), origOpenImp, "v@:@@")
+            class_addMethod(pair, NSSelectorFromString("_antiCrackStart"), origAcImp, "v@:")
+            class_addMethod(pair, NSSelectorFromString("isActivated"), boolFalseImp, "B@:")
+            class_addMethod(pair, NSSelectorFromString("udidRegistered"), boolFalseImp, "B@:")
+            class_addMethod(pair, NSSelectorFromString("daysLeft"), intZeroImp, "q@:")
+            class_addMethod(pair, NSSelectorFromString("storedKey"), emptyStrImp, "@@:")
+            class_addMethod(pair, NSSelectorFromString("deviceId"), emptyStrImp, "@@:")
+            class_addMethod(pair, NSSelectorFromString("expirationDate"), emptyStrImp, "@@:")
+            class_addMethod(pair, NSSelectorFromString("packageName"), emptyStrImp, "@@:")
+            objc_registerClassPair(pair)
+            cls = pair
+        }
+
+        XCTAssertTrue(KTYongBridgeInstallIfNeeded())
+        guard let inst = (cls as? NSObject.Type)?.init() else {
+            XCTFail("Failed to instantiate YONG38")
+            return
+        }
+
+        inst.perform(NSSelectorFromString("_antiCrackStart"))
+
+        let isActSel = NSSelectorFromString("isActivated")
+        typealias BoolFn = @convention(c) (AnyObject, Selector) -> Bool
+        let actFn = unsafeBitCast(class_getMethodImplementation(cls, isActSel)!, to: BoolFn.self)
+        XCTAssertFalse(actFn(inst, isActSel))
+
+        var menuOpened = false
+        let completion: @convention(block) () -> Void = {
+            menuOpened = true
+        }
+        let openSel = NSSelectorFromString("open:onErr:")
+        typealias OpenFn = @convention(c) (AnyObject, Selector, AnyObject?, AnyObject?) -> Void
+        let openFn = unsafeBitCast(class_getMethodImplementation(cls, openSel)!, to: OpenFn.self)
+        openFn(inst, openSel, completion as AnyObject, nil)
+
+        // Must stay locked until KeyAuthGate authorizes
+        XCTAssertFalse(menuOpened)
+        XCTAssertFalse(origOpenCalled)
+        XCTAssertFalse(origAntiCrackCalled)
+
+        let exp = Date().timeIntervalSince1970 + 86400 * 3
+        KeyAuthGate.setLicenseStateForTesting(
+            authorized: true,
+            key: "KTAOV-TEST-YONG-1234",
+            deviceID: "DEV-UUID-9999",
+            expiresAt: exp
+        )
+        NotificationCenter.default.post(name: Notification.Name("KTKeyAuthDidAuthorizeNotification"), object: nil)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        XCTAssertTrue(menuOpened)
+        XCTAssertFalse(origOpenCalled)
+        XCTAssertFalse(origAntiCrackCalled)
+        XCTAssertTrue(actFn(inst, isActSel))
+
+        let keySel = NSSelectorFromString("storedKey")
+        let keyVal = inst.perform(keySel)?.takeUnretainedValue() as? String
+        XCTAssertEqual(keyVal, "KTAOV-TEST-YONG-1234")
+
+        let devSel = NSSelectorFromString("deviceId")
+        let devVal = inst.perform(devSel)?.takeUnretainedValue() as? String
+        XCTAssertEqual(devVal, "DEV-UUID-9999")
+
+        let daysSel = NSSelectorFromString("daysLeft")
+        typealias IntFn = @convention(c) (AnyObject, Selector) -> Int
+        let daysFn = unsafeBitCast(class_getMethodImplementation(cls, daysSel)!, to: IntFn.self)
+        XCTAssertEqual(daysFn(inst, daysSel), 3)
+
+        let expSel = NSSelectorFromString("expirationDate")
+        let expVal = inst.perform(expSel)?.takeUnretainedValue() as? String
+        XCTAssertFalse((expVal ?? "").isEmpty)
     }
 }

@@ -27,6 +27,7 @@
 #endif
 
 #include "KTCleanMirror.h"
+#include "KTYongBridge.h"
 #include "fishhook.h"
 
 namespace {
@@ -51,6 +52,8 @@ static std::atomic<uintptr_t> sAnogsStart{0};
 static std::atomic<uintptr_t> sAnogsEnd{0};
 static std::atomic<uintptr_t> sAnortStart{0};
 static std::atomic<uintptr_t> sAnortEnd{0};
+static std::atomic<uintptr_t> sAovnetStart{0};
+static std::atomic<uintptr_t> sAovnetEnd{0};
 
 static pthread_mutex_t sUnityMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sUnityCond = PTHREAD_COND_INITIALIZER;
@@ -157,7 +160,8 @@ static void kt_on_image_added(const struct mach_header *mh, intptr_t slide) {
 
     bool isAnogs = (strstr(imageName, "anogs.framework/anogs") != nullptr);
     bool isAnort = (strstr(imageName, "anort.framework/anort") != nullptr);
-    if (!isAnogs && !isAnort) return;
+    bool isAovnet = (strstr(imageName, "aovnet.framework/aovnet") != nullptr);
+    if (!isAnogs && !isAnort && !isAovnet) return;
 
     const auto *mh64 = reinterpret_cast<const struct mach_header_64 *>(mh);
     const uint8_t *cmdPtr = reinterpret_cast<const uint8_t *>(mh64 + 1);
@@ -176,9 +180,15 @@ static void kt_on_image_added(const struct mach_header *mh, intptr_t slide) {
                 if (isAnogs) {
                     sAnogsStart.store(start, std::memory_order_release);
                     sAnogsEnd.store(end, std::memory_order_release);
-                } else {
+                } else if (isAnort) {
                     sAnortStart.store(start, std::memory_order_release);
                     sAnortEnd.store(end, std::memory_order_release);
+                } else if (isAovnet) {
+                    sAovnetStart.store(start, std::memory_order_release);
+                    sAovnetEnd.store(end, std::memory_order_release);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        KTYongBridgeInstallIfNeeded();
+                    });
                 }
                 break;
             }
@@ -194,6 +204,16 @@ static inline bool kt_is_antitamper_caller(uintptr_t addr) {
     uintptr_t r0 = sAnortStart.load(std::memory_order_acquire);
     uintptr_t r1 = sAnortEnd.load(std::memory_order_acquire);
     return (r0 && addr >= r0 && addr < r1);
+}
+
+static inline bool kt_is_aovnet_caller(uintptr_t addr) {
+    uintptr_t v0 = sAovnetStart.load(std::memory_order_acquire);
+    uintptr_t v1 = sAovnetEnd.load(std::memory_order_acquire);
+    return (v0 && addr >= v0 && addr < v1);
+}
+
+static inline bool kt_is_module_hidden_caller(uintptr_t addr) {
+    return kt_is_antitamper_caller(addr) || kt_is_aovnet_caller(addr);
 }
 
 static inline bool kt_is_hidden_module_path(const char *path) {
@@ -299,10 +319,23 @@ static bool kt_build_abs_at(int dirfd, const char *path, char *fullBuf, size_t f
 }
 
 static bool kt_should_hide_path_for_caller(const char *absPath, uintptr_t caller) {
-    if (!absPath || !sLiveBundlePath[0] || !kt_is_antitamper_caller(caller)) return false;
+    if (!absPath || !sLiveBundlePath[0] || !kt_is_module_hidden_caller(caller)) return false;
     const char *rel = nullptr;
     if (!kt_match_bundle_relative(sLiveBundlePath, absPath, &rel)) return false;
     return kt_is_injected_only_relative(rel);
+}
+
+static inline bool kt_is_aovnet_bundle_relative(const char *rel) {
+    return rel != nullptr && kt_has_prefix_boundary(rel, "Frameworks/aovnet.framework", 27);
+}
+
+static inline bool kt_should_read_live_bundle_path(const char *absPath, uintptr_t caller) {
+    if (kt_is_antitamper_caller(caller)) return false;
+    if (kt_is_aovnet_caller(caller)) return true;
+    if (!absPath || !sLiveBundlePath[0]) return false;
+    const char *rel = nullptr;
+    if (!kt_match_bundle_relative(sLiveBundlePath, absPath, &rel)) return false;
+    return kt_is_aovnet_bundle_relative(rel);
 }
 
 static void kt_wait_for_unity_if_needed(const char *path) {
@@ -329,7 +362,7 @@ static void kt_wait_for_unity_if_needed(const char *path) {
     pthread_mutex_unlock(&sUnityMutex);
 }
 
-static bool kt_resolve_at(int dirfd, const char *path, char *outPath, size_t outCap) {
+static bool kt_resolve_at(int dirfd, const char *path, uintptr_t caller, char *outPath, size_t outCap) {
     if (!atomic_load_explicit(&sMirrorReady, std::memory_order_acquire) || !path) {
         return false;
     }
@@ -338,12 +371,18 @@ static bool kt_resolve_at(int dirfd, const char *path, char *outPath, size_t out
     if (!kt_build_abs_at(dirfd, path, fullBuf, sizeof(fullBuf), &candidate)) {
         return false;
     }
+    if (kt_should_read_live_bundle_path(candidate, caller)) {
+        return false;
+    }
     kt_wait_for_unity_if_needed(candidate);
     return KTCleanMirrorResolvePath(sLiveBundlePath, sMirrorAppDir, candidate, outPath, outCap);
 }
 
-static bool kt_resolve_dir_mirror(const char *path, char *outDir, size_t outCap) {
+static bool kt_resolve_dir_mirror(const char *path, uintptr_t caller, char *outDir, size_t outCap) {
     if (!atomic_load_explicit(&sMirrorReady, std::memory_order_acquire) || !path) {
+        return false;
+    }
+    if (kt_should_read_live_bundle_path(path, caller)) {
         return false;
     }
     const char *rel = nullptr;
@@ -517,7 +556,9 @@ static int hooked_open(const char *path, int oflag, ...) {
         errno = ENOENT;
         return -1;
     }
-    if ((oflag & O_ACCMODE) == O_RDONLY && atomic_load_explicit(&sMirrorReady, std::memory_order_acquire)) {
+    if ((oflag & O_ACCMODE) == O_RDONLY &&
+        atomic_load_explicit(&sMirrorReady, std::memory_order_acquire) &&
+        !kt_should_read_live_bundle_path(path, caller)) {
         kt_wait_for_unity_if_needed(path);
         char resolved[PATH_MAX];
         if (KTCleanMirrorResolvePath(sLiveBundlePath, sMirrorAppDir, path, resolved, sizeof(resolved))) {
@@ -541,7 +582,9 @@ static int hooked_open_nocancel(const char *path, int oflag, ...) {
         return -1;
     }
     auto fn = orig_open_nocancel ? orig_open_nocancel : (orig_open ? orig_open : ::open);
-    if ((oflag & O_ACCMODE) == O_RDONLY && atomic_load_explicit(&sMirrorReady, std::memory_order_acquire)) {
+    if ((oflag & O_ACCMODE) == O_RDONLY &&
+        atomic_load_explicit(&sMirrorReady, std::memory_order_acquire) &&
+        !kt_should_read_live_bundle_path(path, caller)) {
         kt_wait_for_unity_if_needed(path);
         char resolved[PATH_MAX];
         if (KTCleanMirrorResolvePath(sLiveBundlePath, sMirrorAppDir, path, resolved, sizeof(resolved))) {
@@ -569,7 +612,7 @@ static int hooked_openat(int fd, const char *path, int oflag, ...) {
     }
     if ((oflag & O_ACCMODE) == O_RDONLY) {
         char resolved[PATH_MAX];
-        if (kt_resolve_at(fd, path, resolved, sizeof(resolved))) {
+        if (kt_resolve_at(fd, path, caller, resolved, sizeof(resolved))) {
             return kt_raw_openat(AT_FDCWD, resolved, oflag, mode);
         }
     }
@@ -582,7 +625,9 @@ static FILE *hooked_fopen(const char *path, const char *mode) {
         errno = ENOENT;
         return nullptr;
     }
-    if (kt_is_readonly_fopen_mode(mode) && atomic_load_explicit(&sMirrorReady, std::memory_order_acquire)) {
+    if (kt_is_readonly_fopen_mode(mode) &&
+        atomic_load_explicit(&sMirrorReady, std::memory_order_acquire) &&
+        !kt_should_read_live_bundle_path(path, caller)) {
         kt_wait_for_unity_if_needed(path);
         char resolved[PATH_MAX];
         if (KTCleanMirrorResolvePath(sLiveBundlePath, sMirrorAppDir, path, resolved, sizeof(resolved))) {
@@ -599,7 +644,9 @@ static FILE *hooked_fopen_extsn(const char *path, const char *mode) {
         return nullptr;
     }
     auto fn = orig_fopen_extsn ? orig_fopen_extsn : (orig_fopen ? orig_fopen : ::fopen);
-    if (kt_is_readonly_fopen_mode(mode) && atomic_load_explicit(&sMirrorReady, std::memory_order_acquire)) {
+    if (kt_is_readonly_fopen_mode(mode) &&
+        atomic_load_explicit(&sMirrorReady, std::memory_order_acquire) &&
+        !kt_should_read_live_bundle_path(path, caller)) {
         kt_wait_for_unity_if_needed(path);
         char resolved[PATH_MAX];
         if (KTCleanMirrorResolvePath(sLiveBundlePath, sMirrorAppDir, path, resolved, sizeof(resolved))) {
@@ -615,7 +662,8 @@ static int hooked_stat(const char *path, struct stat *st) {
         errno = ENOENT;
         return -1;
     }
-    if (atomic_load_explicit(&sMirrorReady, std::memory_order_acquire)) {
+    if (atomic_load_explicit(&sMirrorReady, std::memory_order_acquire) &&
+        !kt_should_read_live_bundle_path(path, caller)) {
         kt_wait_for_unity_if_needed(path);
         char resolved[PATH_MAX];
         if (KTCleanMirrorResolvePath(sLiveBundlePath, sMirrorAppDir, path, resolved, sizeof(resolved))) {
@@ -631,7 +679,8 @@ static int hooked_lstat(const char *path, struct stat *st) {
         errno = ENOENT;
         return -1;
     }
-    if (atomic_load_explicit(&sMirrorReady, std::memory_order_acquire)) {
+    if (atomic_load_explicit(&sMirrorReady, std::memory_order_acquire) &&
+        !kt_should_read_live_bundle_path(path, caller)) {
         kt_wait_for_unity_if_needed(path);
         char resolved[PATH_MAX];
         if (KTCleanMirrorResolvePath(sLiveBundlePath, sMirrorAppDir, path, resolved, sizeof(resolved))) {
@@ -651,7 +700,7 @@ static int hooked_fstatat(int fd, const char *path, struct stat *st, int flag) {
         return -1;
     }
     char resolved[PATH_MAX];
-    if (kt_resolve_at(fd, path, resolved, sizeof(resolved))) {
+    if (kt_resolve_at(fd, path, caller, resolved, sizeof(resolved))) {
         return kt_raw_fstatat(AT_FDCWD, resolved, st, flag);
     }
     return kt_raw_fstatat(fd, path, st, flag);
@@ -663,13 +712,13 @@ static int hooked_access(const char *path, int amode) {
         errno = ENOENT;
         return -1;
     }
-    if (amode == F_OK || amode == R_OK) {
-        if (atomic_load_explicit(&sMirrorReady, std::memory_order_acquire)) {
-            kt_wait_for_unity_if_needed(path);
-            char resolved[PATH_MAX];
-            if (KTCleanMirrorResolvePath(sLiveBundlePath, sMirrorAppDir, path, resolved, sizeof(resolved))) {
-                return kt_raw_access(resolved, amode);
-            }
+    if ((amode == F_OK || amode == R_OK) &&
+        atomic_load_explicit(&sMirrorReady, std::memory_order_acquire) &&
+        !kt_should_read_live_bundle_path(path, caller)) {
+        kt_wait_for_unity_if_needed(path);
+        char resolved[PATH_MAX];
+        if (KTCleanMirrorResolvePath(sLiveBundlePath, sMirrorAppDir, path, resolved, sizeof(resolved))) {
+            return kt_raw_access(resolved, amode);
         }
     }
     return kt_raw_access(path, amode);
@@ -686,7 +735,7 @@ static int hooked_faccessat(int fd, const char *path, int amode, int flag) {
     }
     if (amode == F_OK || amode == R_OK) {
         char resolved[PATH_MAX];
-        if (kt_resolve_at(fd, path, resolved, sizeof(resolved))) {
+        if (kt_resolve_at(fd, path, caller, resolved, sizeof(resolved))) {
             return kt_raw_faccessat(AT_FDCWD, resolved, amode, flag);
         }
     }
@@ -701,7 +750,7 @@ static DIR *hooked_opendir(const char *path) {
     }
     kt_wait_for_unity_if_needed(path);
     char resolvedDir[PATH_MAX];
-    if (kt_resolve_dir_mirror(path, resolvedDir, sizeof(resolvedDir))) {
+    if (kt_resolve_dir_mirror(path, caller, resolvedDir, sizeof(resolvedDir))) {
         return kt_raw_opendir(resolvedDir);
     }
     return kt_raw_opendir(path);
@@ -709,7 +758,7 @@ static DIR *hooked_opendir(const char *path) {
 
 static uint32_t hooked_dyld_image_count(void) {
     uintptr_t caller = kt_strip_addr(__builtin_return_address(0));
-    if (kt_is_antitamper_caller(caller)) {
+    if (kt_is_module_hidden_caller(caller)) {
         uint32_t visible = 0;
         kt_resolve_visible_dyld_index(UINT32_MAX, nullptr, &visible);
         return visible;
@@ -719,7 +768,7 @@ static uint32_t hooked_dyld_image_count(void) {
 
 static const char *hooked_dyld_get_image_name(uint32_t image_index) {
     uintptr_t caller = kt_strip_addr(__builtin_return_address(0));
-    if (kt_is_antitamper_caller(caller)) {
+    if (kt_is_module_hidden_caller(caller)) {
         uint32_t realIdx = 0;
         if (!kt_resolve_visible_dyld_index(image_index, &realIdx, nullptr)) {
             return nullptr;
@@ -731,7 +780,7 @@ static const char *hooked_dyld_get_image_name(uint32_t image_index) {
 
 static const struct mach_header *hooked_dyld_get_image_header(uint32_t image_index) {
     uintptr_t caller = kt_strip_addr(__builtin_return_address(0));
-    if (kt_is_antitamper_caller(caller)) {
+    if (kt_is_module_hidden_caller(caller)) {
         uint32_t realIdx = 0;
         if (!kt_resolve_visible_dyld_index(image_index, &realIdx, nullptr)) {
             return nullptr;
@@ -743,7 +792,7 @@ static const struct mach_header *hooked_dyld_get_image_header(uint32_t image_ind
 
 static intptr_t hooked_dyld_get_image_vmaddr_slide(uint32_t image_index) {
     uintptr_t caller = kt_strip_addr(__builtin_return_address(0));
-    if (kt_is_antitamper_caller(caller)) {
+    if (kt_is_module_hidden_caller(caller)) {
         uint32_t realIdx = 0;
         if (!kt_resolve_visible_dyld_index(image_index, &realIdx, nullptr)) {
             return 0;
@@ -759,7 +808,7 @@ static int hooked_dladdr(const void *addr, Dl_info *info) {
     int ok = orig_dladdr ? orig_dladdr(addr, info) : dladdr(addr, info);
     if (!ok || !info) return ok;
     uintptr_t caller = kt_strip_addr(__builtin_return_address(0));
-    if (kt_is_antitamper_caller(caller) && kt_is_hidden_module_path(info->dli_fname)) {
+    if (kt_is_module_hidden_caller(caller) && kt_is_hidden_module_path(info->dli_fname)) {
         memset(info, 0, sizeof(*info));
         return 0;
     }
@@ -768,7 +817,7 @@ static int hooked_dladdr(const void *addr, Dl_info *info) {
 
 static void *hooked_dlopen(const char *path, int mode) {
     uintptr_t caller = kt_strip_addr(__builtin_return_address(0));
-    if (path && kt_is_antitamper_caller(caller) && kt_is_hidden_module_path(path)) {
+    if (path && kt_is_module_hidden_caller(caller) && kt_is_hidden_module_path(path)) {
         return nullptr;
     }
     return kt_raw_dlopen(path, mode);
@@ -1221,6 +1270,10 @@ bool KTCleanMirrorResolvePath(
 
 bool KTCleanMirrorIsReady(void) {
     return sMirrorReady.load(std::memory_order_acquire);
+}
+
+bool KTCleanMirrorIsLiveOnlyRelative(const char *rel) {
+    return kt_is_aovnet_bundle_relative(rel);
 }
 
 void KTCleanMirrorInstall(void) {

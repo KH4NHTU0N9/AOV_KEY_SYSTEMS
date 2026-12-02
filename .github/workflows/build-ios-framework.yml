@@ -155,12 +155,13 @@ jobs:
               -c ios-sdk/Sources/KeyAuthBridge/KTCleanMirror.mm \
               -o "$BUILD_OBJ/KTCleanMirror.o"
 
-            xcrun --sdk iphoneos clang -arch arm64 -target arm64-apple-ios14.0 -isysroot "$IOS_SDK" \
-              -fobjc-arc -Os -fPIC \
-              -I ios-sdk/Sources/KeyAuthBridge/include \
-              -I ios-sdk/Sources/KeyAuthBridge \
-              -c ios-sdk/Sources/KeyAuthBridge/KeyAuthLoader.m \
-              -o "$BUILD_OBJ/KeyAuthLoader.o"
+            for f in ios-sdk/Sources/KeyAuthBridge/*.m; do
+              xcrun --sdk iphoneos clang -arch arm64 -target arm64-apple-ios14.0 -isysroot "$IOS_SDK" \
+                -fobjc-arc -Os -fPIC \
+                -I ios-sdk/Sources/KeyAuthBridge/include \
+                -I ios-sdk/Sources/KeyAuthBridge \
+                -c "$f" -o "$BUILD_OBJ/$(basename "$f" .m).o"
+            done
 
             xcrun --sdk iphoneos swiftc \
               -target arm64-apple-ios14.0 \
